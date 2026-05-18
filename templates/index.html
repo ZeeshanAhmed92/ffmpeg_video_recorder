@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FFmpeg Dashboard</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <script src="{{ url_for('static', filename='js/video.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/videojs.hotkeys.min.js') }}"></script>
+
+  <link href="{{ url_for('static', filename='css/video-js.min.css') }}" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/fontawesome/css/all.min.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/home.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/sources.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/recordings.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/schedules.css') }}">
+
+<!-- range slider -->
+  <script src="{{ url_for('static', filename='js/nouislider.min.js') }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/nouislider.min.css') }}">
+
+<!-- vjs theme -->
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/vjs-theme-city.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/vjs-theme-fantasy.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/vjs-theme-forest.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/vjs-theme-sea.css') }}">
+</head>
+<body>
+  <div class="layout">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <h2 class="logo">FFDash</h2>
+      <nav>
+        <a href="#" class="active" onclick="loadHome()"><i class="fa-solid fa-house"></i> Home</a>
+        <a href="#" onclick="loadSources()"><i class="fa-solid fa-video"></i> Sources</a>
+        <a href="#" onclick="loadSchedules()"><i class="fa-solid fa-calendar-days"></i> Schedules</a>
+        <a href="#" onclick="intRecordingPage()"><i class="fa-solid fa-record-vinyl"></i> Recordings</a>
+        <a href="#" onclick="loadSettings()"><i class="fa-solid fa-gear"></i> Settings</a>
+      </nav>
+    </aside>
+
+    <aside class="channel_sidebar" id="channel_sidebar">
+      <h3>Channels</h3>
+      <div class="channel-search">
+        <i class="fa-solid fa-magnifying-glass"></i>
+        <input type="text" id="channelSearchInput" placeholder="Search channels..." />
+      </div>
+      <div class="channel-list" id="channel_list">
+        <!-- Dynamic items -->
+      </div>
+    </aside>
+
+    <!-- Main -->
+    <main class="main">
+      <!-- Topbar -->
+      <!--<header class="topbar">
+        <div class="top-left">Dashboard</div>
+        <div class="top-right">
+          <a href="#">User</a> 
+           <a href="#">Logout</a>
+        </div>
+      </header> -->
+
+      <!-- Main content -->
+      <section class="content" id="content">
+        <h1>Welcome!</h1>
+        <p>Use the sidebar to add sources or manage recordings.</p>
+      </section>
+    </main>
+
+    <!-- Rightbar -->
+    <aside class="rightbar" id="rightbar">
+      <!-- Remove the button from here -->
+      <h3>Status</h3>
+      <p>No active recordings</p>
+    </aside>
+
+    <!-- Add the toggle button inside .main, but positioned to stick to the right edge -->
+    <div class="rightbar-toggle-wrapper">
+      <button id="toggle-rightbar" class="toggle-rightbar-btn">
+        <i class="fa-solid fa-chevron-right"></i>
+      </button>
+    </div>
+
+  </div>
+  <script src="{{ url_for('static', filename='js/home.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/sources.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/schedules.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/settings.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/recordings.js') }}"></script>
+</body>
+</html>

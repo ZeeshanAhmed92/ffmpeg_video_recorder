@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# SQLite databases
+*.db
+
+# Logs
+Logs/
+
+# Runtime-generated user session data
+user_data/
+
+# Local recording folder (if stored inside project)
+RECORD/

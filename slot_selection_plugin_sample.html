@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Weekly Recording Slot Selector</title>
+
+<style>
+  body {
+    font-family: Arial, sans-serif;
+    padding: 20px;
+  }
+
+  .schedule {
+    display: grid;
+    grid-template-columns: 80px repeat(48, 1fr);
+    border: 1px solid #ccc;
+    user-select: none;
+    position: relative;
+  }
+
+  .day {
+    background: #f5f5f5;
+    border-bottom: 1px solid #ccc;
+    padding: 6px;
+    font-weight: bold;
+  }
+
+  .slot {
+    border: 1px solid #e0e0e0;
+    height: 26px;
+    cursor: pointer;
+    position: relative;
+  }
+
+  .slot.selected {
+    background-color: #4caf50;
+  }
+
+  .time-header {
+    font-size: 11px;
+    text-align: center;
+    border-left: 1px solid #ddd;
+    color: #444;
+  }
+
+  .selection-box {
+    position: absolute;
+    border: 1px dashed #2196f3;
+    background: rgba(33,150,243,0.15);
+    pointer-events: none;
+    z-index: 1000;
+  }
+
+  .tooltip {
+    position: absolute;
+    background: #222;
+    color: #fff;
+    padding: 4px 8px;
+    font-size: 12px;
+    border-radius: 4px;
+    pointer-events: none;
+    white-space: nowrap;
+    z-index: 2000;
+    display: none;
+  }
+
+  button {
+    margin-top: 15px;
+    padding: 8px 12px;
+  }
+
+  #output {
+    margin-top: 15px;
+    white-space: pre;
+    background: #111;
+    color: #0f0;
+    padding: 10px;
+    max-height: 300px;
+    overflow: auto;
+  }
+</style>
+</head>
+
+<body>
+
+<h2>Weekly Recording Schedule</h2>
+
+<div class="schedule" id="schedule"></div>
+
+<button onclick="generateJSON()">Generate JSON</button>
+
+<pre id="output"></pre>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+const days = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+const slotsPerDay = 48;
+
+const schedule = document.getElementById("schedule");
+const tooltip = document.getElementById("tooltip");
+
+let selectionBox = null;
+let startX = 0;
+let startY = 0;
+let dragMode = null; // select | unselect
+let initialSelection = new Map();
+
+// ---------- BUILD HEADER ----------
+schedule.appendChild(document.createElement("div"));
+for (let i = 0; i < slotsPerDay; i++) {
+  const t = document.createElement("div");
+  t.className = "time-header";
+  if (i % 2 === 0) t.textContent = formatHourLabel(i / 2);
+  schedule.appendChild(t);
+}
+
+// ---------- BUILD GRID ----------
+days.forEach(day => {
+  const d = document.createElement("div");
+  d.className = "day";
+  d.textContent = day;
+  schedule.appendChild(d);
+
+  for (let i = 0; i < slotsPerDay; i++) {
+    const slot = document.createElement("div");
+    slot.className = "slot";
+    slot.dataset.day = day;
+    slot.dataset.index = i;
+
+    // Single click toggle
+    slot.addEventListener("click", () => {
+      if (!dragMode) slot.classList.toggle("selected");
+    });
+
+    // Tooltip
+    slot.addEventListener("mousemove", e => {
+      tooltip.style.display = "block";
+      tooltip.innerHTML =
+        `<b>${day}</b><br>${indexToTimeAMPM(i)} – ${indexToTimeAMPM(i + 1)}`;
+      tooltip.style.left = e.pageX + 10 + "px";
+      tooltip.style.top = e.pageY + 10 + "px";
+    });
+
+    slot.addEventListener("mouseleave", () => {
+      tooltip.style.display = "none";
+    });
+
+    schedule.appendChild(slot);
+  }
+});
+
+// Disable right-click menu
+schedule.addEventListener("contextmenu", e => e.preventDefault());
+
+// ---------- MARQUEE SELECTION ----------
+schedule.addEventListener("mousedown", e => {
+  if (!e.target.classList.contains("slot")) return;
+
+  dragMode = e.button === 2 ? "unselect" : "select";
+  startX = e.pageX;
+  startY = e.pageY;
+
+  // Save initial selection state
+  initialSelection.clear();
+  document.querySelectorAll(".slot").forEach(slot => {
+    initialSelection.set(slot, slot.classList.contains("selected"));
+  });
+
+  selectionBox = document.createElement("div");
+  selectionBox.className = "selection-box";
+  document.body.appendChild(selectionBox);
+
+  document.addEventListener("mousemove", onMouseMove);
+  document.addEventListener("mouseup", onMouseUp);
+});
+
+function onMouseMove(e) {
+  const x = Math.min(e.pageX, startX);
+  const y = Math.min(e.pageY, startY);
+  const w = Math.abs(e.pageX - startX);
+  const h = Math.abs(e.pageY - startY);
+
+  Object.assign(selectionBox.style, {
+    left: x + "px",
+    top: y + "px",
+    width: w + "px",
+    height: h + "px"
+  });
+
+  const rect = selectionBox.getBoundingClientRect();
+
+  document.querySelectorAll(".slot").forEach(slot => {
+    // Restore initial state
+    slot.classList.toggle("selected", initialSelection.get(slot));
+
+    const r = slot.getBoundingClientRect();
+    const hit =
+      r.left < rect.right &&
+      r.right > rect.left &&
+      r.top < rect.bottom &&
+      r.bottom > rect.top;
+
+    if (hit) {
+      slot.classList.toggle("selected", dragMode === "select");
+    }
+  });
+}
+
+function onMouseUp() {
+  if (selectionBox) selectionBox.remove();
+  selectionBox = null;
+  dragMode = null;
+  initialSelection.clear();
+
+  document.removeEventListener("mousemove", onMouseMove);
+  document.removeEventListener("mouseup", onMouseUp);
+}
+
+// ---------- JSON EXPORT ----------
+function generateJSON() {
+  const result = {};
+
+  days.forEach(day => {
+    const slots = [...document.querySelectorAll(`.slot[data-day="${day}"]`)];
+    const selected = slots
+      .filter(s => s.classList.contains("selected"))
+      .map(s => parseInt(s.dataset.index))
+      .sort((a,b) => a-b);
+
+    if (!selected.length) return;
+
+    result[day] = [];
+    let start = selected[0];
+
+    for (let i = 1; i <= selected.length; i++) {
+      if (selected[i] !== selected[i-1] + 1) {
+        result[day].push({
+          from: indexToTimeAMPM(start),
+          to: indexToTimeAMPM(selected[i-1] + 1)
+        });
+        start = selected[i];
+      }
+    }
+  });
+
+  document.getElementById("output").textContent =
+    JSON.stringify(result, null, 2);
+}
+
+// ---------- TIME HELPERS ----------
+function indexToTimeAMPM(i) {
+  let h = Math.floor(i / 2);
+  let m = i % 2 ? "30" : "00";
+  let ampm = h >= 12 ? "PM" : "AM";
+  h = h % 12 || 12;
+  return `${h}:${m} ${ampm}`;
+}
+
+function formatHourLabel(h) {
+  const ampm = h >= 12 ? "PM" : "AM";
+  const hour = h % 12 || 12;
+  return `${hour} ${ampm}`;
+}
+
+
+// ---- DEMO: load default slots from DB ----
+function timeToIndexAMPM(timeStr) {
+  // "9:30 AM" → index
+  const [time, ampm] = timeStr.split(" ");
+  let [h, m] = time.split(":").map(Number);
+
+  if (ampm === "PM" && h !== 12) h += 12;
+  if (ampm === "AM" && h === 12) h = 0;
+
+  return h * 2 + (m === 30 ? 1 : 0);
+}
+
+function applySavedSchedule(scheduleData) {
+  Object.entries(scheduleData).forEach(([day, ranges]) => {
+    ranges.forEach(range => {
+      const start = timeToIndexAMPM(range.from);
+      const end = timeToIndexAMPM(range.to);
+
+      for (let i = start; i < end; i++) {
+        const slot = document.querySelector(
+          `.slot[data-day="${day}"][data-index="${i}"]`
+        );
+        if (slot) slot.classList.add("selected");
+      }
+    });
+  });
+}
+
+const savedSchedule = {
+  "Mon": [
+    { "from": "9:00 AM", "to": "12:30 PM" },
+    { "from": "3:00 PM", "to": "5:00 PM" }
+  ],
+  "Wed": [
+    { "from": "1:30 PM", "to": "4:00 PM" }
+  ],
+  "Fri": [
+    { "from": "10:00 AM", "to": "11:00 AM" }
+  ]
+};
+
+applySavedSchedule(savedSchedule);
+</script>
+
+</body>
+</html>

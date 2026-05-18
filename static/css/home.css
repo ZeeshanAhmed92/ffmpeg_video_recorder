@@ -1,0 +1,87 @@
+/* Dashboard cards */
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 15px;
+  margin-top: 20px;
+}
+
+.dash-card {
+  background: #2a2a2a;
+  color: #fff;
+  padding: 15px;
+  border-radius: 10px;
+  box-shadow: 0 2px 5px rgba(0,0,0,0.3);
+  transition: transform 0.3s;
+}
+
+.dash-card:hover {
+  transform: scale(1.03);
+}
+
+.dash-card h4 {
+  margin-bottom: 10px;
+  font-size: 14px;
+  color: #9f44b4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dash-card .value {
+  font-size: 26px;
+  font-weight: bold;
+  margin-bottom: 5px;
+}
+
+.dash-card .note {
+  font-size: 12px;
+  color: #bbb;
+}
+
+.status-active {
+  color: #28a745;
+}
+.status-idle {
+  color: #ff9800;
+}
+.status-error {
+  color: #e74c3c;
+}
+
+
+.status-section {
+  margin: 12px 0;
+}
+
+.status-section h4 {
+  margin: 8px 0 6px;
+  font-size: 0.95em;
+  color: #9ca3af;
+}
+.status-badge {
+  display: inline-block;
+  padding:    4px 10px;
+  margin:     4px 6px 4px 0;
+  border-radius: 999px;
+  font-size:  0.82em;
+  font-weight: 600;
+  color:      white;
+  white-space: nowrap;
+  background-color: #374151; /* fallback color */
+}
+
+/* Your status colors (keep as before) */
+.status-badge.running { background-color: #10b981; }
+.status-badge.error   { background-color: #ef4444; }
+
+/* Make sure parent allows multiple badges in one line */
+.status-section {
+  line-height: 1.4;           /* helps with vertical alignment */
+}
+/* Optional hover */
+.status-badge:hover {
+  opacity: 0.92;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0,0,0,0.25);
+}

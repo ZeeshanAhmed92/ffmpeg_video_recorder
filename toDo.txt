@@ -1,0 +1,99 @@
+
+Bug to fix: Feb-28-2026
+
+2. Video duration while download initially show some emopty part and end with some extra segment
+4. while play on browser no audio.
+
+1  some channel recording fialed while rescdule success -- need some testing
+5. Schedule view mode and edit mode - Done
+3. Keyboard seek not works. - Done
+
+
+
+
+
+setting duration to 30 minutes anbd then to 10 second will  create problem for playback last segment shown in web
+
+Task 20-2-2026
+-------------
+1. Trim with seconds precision, and more user friendly trim to avoid confusion while trim.
+    - start trim (time comes / shows incorrect 
+    - Trimming two way start trim end trim and manually enter time 
+
+
+2. Schedule page changes, 
+              -  multiple source selection,   - Done
+              - change slot duration to 15 minutes.  - Done
+
+
+
+4 Remove "_" from channels name  - Done
+6 Channel Search name in source page - Done
+7 Auto start
+
+
+
+To Do:
+1. While delete schedule stop recording.
+2. Recording monotor like re-connected failed record after some time, 
+        -- is_recording_stalled is commented now since bug, recheck
+3. Conitnues recording.
+
+
+
+
+
+git fetch origin
+git reset --hard origin/main
+git pull
+
+
+
+
+
+
+
+
+
+
+Old-
+---
+Important: to record successdully with rtsp stream in local, first run ffplay with stream url and allow network access.
+
+1. create friendly name for recording folder.----Done
+
+
+2. Add these flags to make recording more resilient:
+
+-err_detect ignore_err \
+-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+-loglevel warning
+
+
+They help handle short network drops without stopping recording.
+
+
+3. IF the flask exit the recording still run on bg, so track it using pid and not schedule on restart, stor pid with schedule.
+
+
+Try this command -hls_playlist_type event
+===========================================
+Recommended mode: EVENT (best for recording)
+Why EVENT?
+
+Playlist grows, but can be closed
+
+Perfect for scheduled / continuous recording
+
+Can be converted to VOD later
+ffmpeg -nostdin -y -i source_url \
+-c:v libx264 -preset veryfast -crf 23 \
+-c:a aac -b:a 128k \
+-f hls \
+-hls_time 20 \
+-hls_playlist_type event \
+-hls_flags independent_segments+append_list \
+-hls_segment_filename "%Y-%m-%d/%H/{schedule_id}_%M-%S.ts" \
+"%Y-%m-%d/%H/playlist.m3u8"
+
+where you give Playlist grows only 60 minutes max?
