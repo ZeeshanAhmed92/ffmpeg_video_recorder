@@ -28,7 +28,8 @@
       "Bash(curl -s -X POST http://127.0.0.1:5000/api/schedules/173 -H 'Content-Type: application/json' -d '{}')",
       "Bash(curl -s -X DELETE \"http://127.0.0.1:5000/api/sources?id=173\")",
       "Bash(kill 32626)",
-      "Bash(kill 32627)"
+      "Bash(kill 32627)",
+      "Bash(sqlite3 app_database.db \".schema\")"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings"

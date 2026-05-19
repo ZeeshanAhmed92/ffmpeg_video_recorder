@@ -302,7 +302,12 @@ def start_recording(schedule_data,multiDay):
     # Full path for this source
     source_folder = os.path.join(base_folder, record_folder_name)
     # Ensure base folder exists
-    os.makedirs(source_folder, exist_ok=True)
+    try:
+        os.makedirs(source_folder, exist_ok=True)
+    except (PermissionError, OSError) as e:
+        logger.error(f"[START] Cannot create recording folder '{source_folder}': {e}")
+        update_recording_status_on_schedule_db(source_id, "error", f"Folder error: {e}")
+        return
 
 
 
@@ -703,6 +708,7 @@ def resume_running_recordings():
             logger.info(f"[STARTUP] Scheduled {i+1}/{len(schedules)}: {schedule['source_name']}")
         except Exception as e:
             logger.error(f"[STARTUP] Failed to schedule {schedule['source_name']}: {e}")
+            update_recording_status_on_schedule_db(schedule["source_id"], "error", f"Startup error: {e}")
         
         # Stagger every channel by 500ms to avoid FFmpeg/DB/socket storm
         time.sleep(0.5)
@@ -1691,12 +1697,17 @@ def system_stats():
     # System stats (unchanged)
     cpu = psutil.cpu_percent(interval=0.3)
     ram = psutil.virtual_memory().percent
-    record_folder = get_setting("recording_folder", "/mnt/RECORD") 
-    disk = shutil.disk_usage(record_folder)
-    disk_total = disk.total
-    disk_used = disk.used
-    
-    disk_percent = round((disk_used / disk_total) * 100, 1)
+    record_folder = get_setting("recording_folder", "/mnt/RECORD")
+    try:
+        disk = shutil.disk_usage(record_folder)
+        disk_total = disk.total
+        disk_used = disk.used
+        disk_percent = round((disk_used / disk_total) * 100, 1)
+    except (FileNotFoundError, PermissionError):
+        disk = shutil.disk_usage("/")
+        disk_total = disk.total
+        disk_used = disk.used
+        disk_percent = round((disk_used / disk_total) * 100, 1)
     net = psutil.net_io_counters()
     #upload_mb = round(net.bytes_sent / 1024 / 1024, 2)
     #download_mb = round(net.bytes_recv / 1024 / 1024, 2)
@@ -1768,9 +1779,9 @@ if __name__ == "__main__":
     ).start()
     
 
-    logger.info(" Starting Flask app on http://0.0.0.0:5000")
+    logger.info(" Starting Flask app on http://0.0.0.0:5004")
     try:
-        app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
+        app.run(host="0.0.0.0", port=5004, debug=False, use_reloader=False)
     finally:
         # Close all thread-local connections
         if hasattr(thread_local, "db_conn"):

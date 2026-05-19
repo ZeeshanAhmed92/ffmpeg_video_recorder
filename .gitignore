@@ -13,3 +13,6 @@ user_data/
 
 # Local recording folder (if stored inside project)
 RECORD/
+
+# Video files
+*.ts
