@@ -52,7 +52,10 @@ async function loadSources() {
                 ${s.current_status}
               </span>
             </td>
-            <td><button onclick="deleteSource(${s.id})">Delete</button></td>
+            <td style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${isStuckError(s.current_status, s.status_msg) ? `<button class="btn-reset" onclick="resetSourceErrors(${s.id})" title="${s.status_msg || ''}">Reset</button>` : ''}
+              <button class="btn-delete" onclick="deleteSource(${s.id})">Delete</button>
+            </td>
           </tr>`).join('')}
       </table>
     </div>
@@ -88,6 +91,17 @@ function getStatusClass(status) {
   if (statusLower.includes('error'))   return 'error';
   if (statusLower === 'not scheduled' || statusLower.includes('not sheduled')) return 'not-scheduled';
   return 'unknown'; // fallback for any other status
+}
+
+function isStuckError(status, msg) {
+  const s = (status || '').toLowerCase();
+  const m = (msg   || '').toLowerCase();
+  return s === 'error' && (m.includes('max_restart') || m.includes('crashed') || m.includes('auto-restart disabled'));
+}
+
+async function resetSourceErrors(id) {
+  await fetch(`/api/sources/${id}/reset_errors`, { method: 'POST' });
+  loadSources();
 }
 
 function getDotClass(status) {

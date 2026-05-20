@@ -98,4 +98,43 @@
   margin-bottom: 10px;
 }
 
+/* Action buttons in sources table */
+.btn-delete {
+  padding: 5px 11px !important;
+  font-size: 12px !important;
+  background: rgba(220,38,38,0.12) !important;
+  color: #f87171 !important;
+  border: 1px solid rgba(220,38,38,0.2) !important;
+  border-radius: 6px !important;
+  cursor: pointer !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+  transform: none !important;
+  transition: background 0.15s !important;
+}
+.btn-delete:hover {
+  background: rgba(220,38,38,0.22) !important;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
+.btn-reset {
+  padding: 5px 11px !important;
+  font-size: 12px !important;
+  background: rgba(245,158,11,0.12) !important;
+  color: #fbbf24 !important;
+  border: 1px solid rgba(245,158,11,0.2) !important;
+  border-radius: 6px !important;
+  cursor: pointer !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+  transform: none !important;
+  transition: background 0.15s !important;
+}
+.btn-reset:hover {
+  background: rgba(245,158,11,0.22) !important;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
 

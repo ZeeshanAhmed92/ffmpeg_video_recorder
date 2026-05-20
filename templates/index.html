@@ -3,7 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>FFmpeg Dashboard</title>
+  <title>FFDash — Video Recorder</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
   <script src="{{ url_for('static', filename='js/video.min.js') }}"></script>
   <script src="{{ url_for('static', filename='js/videojs.hotkeys.min.js') }}"></script>
@@ -31,11 +34,11 @@
     <aside class="sidebar">
       <h2 class="logo">FFDash</h2>
       <nav>
-        <a href="#" class="active" onclick="loadHome()"><i class="fa-solid fa-house"></i> Home</a>
-        <a href="#" onclick="loadSources()"><i class="fa-solid fa-video"></i> Sources</a>
-        <a href="#" onclick="loadSchedules()"><i class="fa-solid fa-calendar-days"></i> Schedules</a>
-        <a href="#" onclick="intRecordingPage()"><i class="fa-solid fa-record-vinyl"></i> Recordings</a>
-        <a href="#" onclick="loadSettings()"><i class="fa-solid fa-gear"></i> Settings</a>
+        <a href="#" class="active" data-page="home"       onclick="navigateTo('home')"><i class="fa-solid fa-house"></i> Home</a>
+        <a href="#"                data-page="sources"    onclick="navigateTo('sources')"><i class="fa-solid fa-video"></i> Sources</a>
+        <a href="#"                data-page="schedules"  onclick="navigateTo('schedules')"><i class="fa-solid fa-calendar-days"></i> Schedules</a>
+        <a href="#"                data-page="recordings" onclick="navigateTo('recordings')"><i class="fa-solid fa-record-vinyl"></i> Recordings</a>
+        <a href="#"                data-page="settings"   onclick="navigateTo('settings')"><i class="fa-solid fa-gear"></i> Settings</a>
       </nav>
     </aside>
 

@@ -4,6 +4,7 @@ async function loadSettings() {
   const res = await fetch('/api/settings');
   const data = await res.json();
   const container = document.getElementById('content');
+  const savedBrowser = data.ytdlp_cookies_from_browser || '';
   container.innerHTML = `
     <h1 class="headerWhite">Settings</h1>
     <h3 class="headerWhite">Recording Folder Path</h3>
@@ -24,8 +25,12 @@ async function loadSettings() {
     </div>
     <h3 class="headerWhite">YouTube Cookies — Browser</h3>
     <div style="margin-top:10px;">
-      <input id="ytdlpCookiesFromBrowser" value="${data.ytdlp_cookies_from_browser || ''}" placeholder="e.g., chrome, firefox, brave" style="width:300px;">
-      <p style="font-size:0.9em; color:#bbb;">Optional. Browser to extract cookies from for age-gated / member-only YouTube content. Leave blank for public streams.</p>
+      <select id="ytdlpCookiesFromBrowser" style="width:300px;">
+        <option value="">— None (public streams only) —</option>
+        <option value="chrome">Chrome</option>
+        <option value="firefox">Firefox</option>
+      </select>
+      <p style="font-size:0.9em; color:#bbb;">Optional. Browser to extract cookies from for age-gated / member-only YouTube content.</p>
     </div>
     <h3 class="headerWhite">YouTube Cookies — File Path</h3>
     <div style="margin-top:10px;">
@@ -34,6 +39,10 @@ async function loadSettings() {
     </div>
     <button onclick="saveSettings()" style="margin-top:20px;">Save Settings</button>
   `;
+
+  // Set the saved browser selection after rendering
+  const browserSelect = document.getElementById('ytdlpCookiesFromBrowser');
+  if (browserSelect) browserSelect.value = savedBrowser;
 }
 
 async function saveSettings() {

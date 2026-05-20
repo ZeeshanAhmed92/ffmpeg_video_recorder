@@ -22,7 +22,7 @@ import psutil
 import shutil
 from contextlib import contextmanager
 import sqlite3
-from ffmpeg_supervisor import ffmpeg_supervisor, start_gap_checker, _mark_started
+from ffmpeg_supervisor import ffmpeg_supervisor, start_gap_checker, _mark_started, _clear_restart_state
 
 scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
 scheduler.start()
@@ -187,6 +187,27 @@ def stop_recording(schedule_data):
 
         # Remove from active list
         active_recordings.pop(source_id, None)
+
+    try:
+        scheduler.remove_job(f"hourly_chunk_{source_id}")
+    except Exception:
+        pass
+
+
+def rotate_hourly_chunk(source_id):
+    """Stop and immediately restart FFmpeg at the top of each hour for clean hour-boundary segment files."""
+    with recording_lock:
+        if source_id not in active_recordings:
+            return
+
+    info = recording_schedules.get(source_id)
+    if not info:
+        return
+    schedule_data, multi_day = info
+
+    logger.info(f"[HOURLY CHUNK] Rotating | source={schedule_data.get('source_name', source_id)}")
+    stop_recording(schedule_data)
+    start_recording(schedule_data, multiDay=multi_day)
 
 
 # ------------------- YouTube URL helpers -------------------
@@ -450,6 +471,18 @@ def start_recording(schedule_data,multiDay):
         recording_schedules[source_id] = (schedule_data, multiDay)  
 
     update_recording_status_on_schedule_db(source_id,"running","Recording started successfully",pid=process.pid)
+
+    try:
+        scheduler.add_job(
+            rotate_hourly_chunk,
+            CronTrigger(minute=0),
+            args=[source_id],
+            id=f"hourly_chunk_{source_id}",
+            replace_existing=True,
+        )
+        logger.info(f"[HOURLY CHUNK] Scheduled | source={schedule_data.get('source_name', source_id)}")
+    except Exception as e:
+        logger.warning(f"[HOURLY CHUNK] Could not schedule: {e}")
 
 
 #--------------------schedule logic--------------------
@@ -852,6 +885,15 @@ def api_sources():
         execute_db("DELETE FROM input_sources WHERE id = ?", (sid,))
         logger.info(f"🗑️ Source deleted: id={sid}")
         return jsonify({"status": "deleted", "id": sid})
+
+
+@app.route("/api/sources/<int:source_id>/reset_errors", methods=["POST"])
+def reset_source_errors(source_id):
+    """Clear the MAX_RESTARTS lockout for a source so it can attempt recording again."""
+    _clear_restart_state(source_id)
+    update_recording_status_on_schedule_db(source_id, "error", "Errors reset — will retry on next gap-check")
+    logger.info(f"[RESET] Restart state cleared for source_id={source_id}")
+    return jsonify({"status": "reset", "source_id": source_id})
 
 
 @app.route("/api/schedules/<int:source_id>", methods=["GET", "POST"])
@@ -1304,7 +1346,19 @@ def api_recording_slots():
         try:
             t = datetime.strptime(time_str, "%H-%M-%S")
             seconds = t.hour * 3600 + t.minute * 60 + t.second
-            parsed_files.append((f, int(session_id), int(duration), seconds))
+            # Use file mtime as actual end-time proxy (reflects when recording stopped)
+            try:
+                mtime = os.path.getmtime(os.path.join(date_folder, f))
+                mtime_dt = datetime.fromtimestamp(mtime)
+                if mtime_dt.strftime("%Y-%m-%d") == date_filter:
+                    mtime_sec = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
+                    # Must be after start and not exceed configured duration
+                    mtime_dur = max(0, min(mtime_sec - seconds, int(duration)))
+                else:
+                    mtime_dur = int(duration)
+            except OSError:
+                mtime_dur = int(duration)
+            parsed_files.append((f, int(session_id), int(duration), seconds, mtime_dur))
         except ValueError:
             continue
 
@@ -1315,54 +1369,41 @@ def api_recording_slots():
     # Sort by start time (seconds)
     parsed_files.sort(key=lambda x: x[3])
 
-    # --- Group into 1-hour slots ---
-    MAX_SLOT_DURATION = 3600/2  # 1/2 hour
+    # Compute effective end for each file.
+    # Priority: 1) next file's start time, 2) mtime-based actual end, 3) configured duration
+    # Always cap at the next hour boundary — hourly rotation guarantees a cut there.
     GAP_THRESHOLD = 60        # 1 min gap breaks continuity
-
-    result = []
-    slot_start = None
-    slot_end = None
-
-    last_end = None
-
-    for fname, session_id, duration, start_sec in parsed_files:
-        end_sec = start_sec + duration
-
-        if slot_start is None:
-            # start first slot
-            slot_start = start_sec
-            slot_end = end_sec
-            last_end = end_sec
-            continue
-
-        gap = start_sec - last_end
-
-        # If gap > 1 min OR slot would exceed 1 hour → close current slot
-        if gap > GAP_THRESHOLD or (end_sec - slot_start) > MAX_SLOT_DURATION:
-            result.append({
-                "from_sec": slot_start,
-                "to_sec": min(slot_start + MAX_SLOT_DURATION, slot_end),
-                "source": source_filter,
-                "date":date_filter
-                
-            })
-            # start new slot
-            slot_start = start_sec
-            slot_end = end_sec
+    file_data = []
+    for i, (fname, session_id, duration, start_sec, mtime_dur) in enumerate(parsed_files):
+        # mtime-based end is more accurate than start + chunk_duration
+        mtime_end = start_sec + mtime_dur if mtime_dur > 30 else start_sec + duration
+        # Cap at next hour boundary (e.g. file starting at 23:00 caps at 86400 = midnight)
+        next_hour = ((start_sec // 3600) + 1) * 3600
+        mtime_end = min(mtime_end, next_hour)
+        if i + 1 < len(parsed_files):
+            next_start = parsed_files[i + 1][3]
+            if next_start < mtime_end + GAP_THRESHOLD:
+                eff_end = next_start
+            else:
+                eff_end = mtime_end
         else:
-            # extend current slot
-            slot_end = end_sec
+            eff_end = mtime_end
+        file_data.append((fname, session_id, duration, start_sec, eff_end))
 
-        last_end = end_sec
-
-    # Add last slot if exists
-    if slot_start is not None:
+    # --- One slot per file ---
+    # Each .ts file becomes its own slot. eff_end already reflects:
+    #   1) next file's start time (if files are back-to-back)
+    #   2) mtime-based actual end time
+    #   3) capped at the next hour boundary (hourly rotation always cuts there)
+    # This gives: chunk=1800 → "6:10-6:40", "6:40-7:00", "7:00-7:30" ...
+    #             chunk=3600 → "6:10-7:00", "7:00-8:00" ...
+    result = []
+    for fname, session_id, duration, start_sec, eff_end in file_data:
         result.append({
-            "from_sec": slot_start,
-            "to_sec": min(slot_start + MAX_SLOT_DURATION, slot_end),
-            "source": source_filter,
-            "date":date_filter
-
+            "from_sec": start_sec,
+            "to_sec":   eff_end,
+            "source":   source_filter,
+            "date":     date_filter,
         })
 
     logging.info(f"Generated {len(result)} slots for {source_filter} {date_filter}")

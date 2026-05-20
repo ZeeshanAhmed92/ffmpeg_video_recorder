@@ -12,40 +12,49 @@ async function loadHome() {
 
   const container = document.getElementById('content');
   container.innerHTML = `
+    <div class="page-eyebrow">Overview</div>
+    <div class="page-title">Dashboard</div>
     <div class="dashboard-grid">
 
       <div class="dash-card" id="resource-card">
-        <h4><i class="fa-solid fa-gauge-high"></i> System Resources</h4>
-
+        <h4><i class="fa-solid fa-microchip"></i> System</h4>
         <div class="resource-row">
-            <span class="label">CPU:</span>
-            <span class="value" id="cpu-value">--%</span>
+          <span class="label">CPU</span>
+          <div class="stat-bar-track"><div class="stat-bar-fill" id="cpu-bar" style="width:0%"></div></div>
+          <span class="value" id="cpu-value">--%</span>
         </div>
-
         <div class="resource-row">
-            <span class="label">RAM:</span>
-            <span class="value" id="ram-value">--%</span>
+          <span class="label">RAM</span>
+          <div class="stat-bar-track"><div class="stat-bar-fill" id="ram-bar" style="width:0%"></div></div>
+          <span class="value" id="ram-value">--%</span>
         </div>
-
-        <p class="note">Live usage updated every 10 sec</p>
-    </div>
+        <p class="note">Live · updates every 10 s</p>
+      </div>
 
       <div class="dash-card" id="recording-card">
-        <h4><i class="fa-solid fa-record-vinyl"></i> Recording Status</h4>
-        <p class="value">--</p>
-        <p class="note">Source: --</p>
+        <h4><i class="fa-solid fa-circle-dot"></i> Recording</h4>
+        <div class="big-stat status-idle" id="rec-big">--</div>
+        <p class="note" id="rec-note">Loading…</p>
       </div>
 
       <div class="dash-card" id="disk-card">
         <h4><i class="fa-solid fa-hard-drive"></i> Storage</h4>
-        <p class="value">--%</p>
-        <p class="note">Free: -- GB / Total: -- GB</p>
+        <div class="big-stat" id="disk-percent-val">--%</div>
+        <div class="disk-bar-track"><div class="disk-bar-fill" id="disk-bar" style="width:0%"></div></div>
+        <p class="note" id="disk-note">Free: -- GB / Total: -- GB</p>
       </div>
 
       <div class="dash-card" id="network-card">
-        <h4><i class="fa-solid fa-network-wired"></i> Network</h4>
-        <p class="value">--</p>
-        <p class="note">Upload / Download</p>
+        <h4><i class="fa-solid fa-wifi"></i> Network</h4>
+        <div class="net-row">
+          <i class="fa-solid fa-arrow-up"></i>
+          <div><div id="net-upload" style="font-size:14px;font-weight:700">-- GB</div><div class="net-label">Upload</div></div>
+        </div>
+        <div class="net-row">
+          <i class="fa-solid fa-arrow-down"></i>
+          <div><div id="net-download" style="font-size:14px;font-weight:700">-- GB</div><div class="net-label">Download</div></div>
+        </div>
+        <p class="note">Cumulative since boot</p>
       </div>
 
     </div>
@@ -55,39 +64,43 @@ async function loadHome() {
 }
 
 
-/* ---------- Menu Click Handler ---------- */
-document.querySelectorAll('.sidebar nav a').forEach(link => {
-  link.addEventListener('click', function () {
-
-    document.querySelectorAll('.sidebar nav a')
-      .forEach(a => a.classList.remove('active'));
-
-    this.classList.add('active');
-
-    currentPage = this.textContent.trim().toLowerCase();
-
-    const showRightbarPages = ["home", "recordings"];
-
-    if (showRightbarPages.includes(currentPage)) {
-      rightbar.classList.remove('hidden');
-      layout.classList.remove('rightbar-hidden');
-      toggleBtn.querySelector('i').classList.remove('fa-chevron-left');
-      toggleBtn.querySelector('i').classList.add('fa-chevron-right');
-    } else {
-      rightbar.classList.add('hidden');
-      layout.classList.add('rightbar-hidden');
-      toggleBtn.querySelector('i').classList.remove('fa-chevron-right');
-      toggleBtn.querySelector('i').classList.add('fa-chevron-left');
-    }
-
-    handleDashboardRefresh(); // Start/Stop interval
+/* ---------- Central Navigation ---------- */
+function navigateTo(page) {
+  // Update active nav link
+  document.querySelectorAll('.sidebar nav a').forEach(a => {
+    a.classList.toggle('active', a.dataset.page === page);
   });
-});
+
+  currentPage = page;
+  localStorage.setItem('ffdash_page', page);
+
+  const showRightbarPages = ["home", "recordings"];
+  if (showRightbarPages.includes(page)) {
+    rightbar.classList.remove('hidden');
+    layout.classList.remove('rightbar-hidden');
+    toggleBtn.querySelector('i').className = 'fa-solid fa-chevron-right';
+  } else {
+    rightbar.classList.add('hidden');
+    layout.classList.add('rightbar-hidden');
+    toggleBtn.querySelector('i').className = 'fa-solid fa-chevron-left';
+  }
+
+  handleDashboardRefresh();
+
+  // Dispatch to the correct page loader
+  switch (page) {
+    case 'home':       loadHome();           break;
+    case 'sources':    loadSources();        break;
+    case 'schedules':  loadSchedules();      break;
+    case 'recordings': intRecordingPage();   break;
+    case 'settings':   loadSettings();       break;
+  }
+}
 
 
 document.addEventListener("DOMContentLoaded", () => {
-  loadHome();
-  handleDashboardRefresh(); // start interval initially
+  const saved = localStorage.getItem('ffdash_page') || 'home';
+  navigateTo(saved);
 });
 
 
@@ -141,44 +154,53 @@ async function updateDashboard() {
     const res = await fetch('/api/system_stats');
     const data = await res.json();
 
-    // System stats
-    document.querySelector("#cpu-value").textContent = data.cpu + "%";
-    document.querySelector("#ram-value").textContent = data.ram + "%";
+    // ── System Resources ───────────────────────────────────────────────
+    const cpu = data.cpu;
+    const ram = data.ram;
 
-    document.querySelector("#disk-card .value").textContent = data.disk_percent + "%";
-    document.querySelector("#disk-card .note").textContent = 
+    document.getElementById("cpu-value").textContent = cpu + "%";
+    document.getElementById("ram-value").textContent = ram + "%";
+
+    const cpuBar = document.getElementById("cpu-bar");
+    cpuBar.style.width = cpu + "%";
+    cpuBar.className = "stat-bar-fill" + (cpu >= 90 ? " alert" : cpu >= 70 ? " warn" : "");
+
+    const ramBar = document.getElementById("ram-bar");
+    ramBar.style.width = ram + "%";
+    ramBar.className = "stat-bar-fill" + (ram >= 90 ? " alert" : ram >= 75 ? " warn" : "");
+
+    // ── Storage ────────────────────────────────────────────────────────
+    const dp = data.disk_percent;
+    document.getElementById("disk-percent-val").textContent = dp + "%";
+    document.getElementById("disk-note").textContent =
       `Free: ${data.disk_free_gb} GB / Total: ${data.disk_total_gb} GB`;
+    const diskBar = document.getElementById("disk-bar");
+    diskBar.style.width = dp + "%";
+    diskBar.className = "disk-bar-fill" + (dp >= 90 ? " alert" : dp >= 75 ? " warn" : "");
 
-    document.querySelector("#network-card .value").textContent = 
-      `${data.upload_gb} GB ↑ / ${data.download_gb} GB ↓`;
+    // ── Network ────────────────────────────────────────────────────────
+    document.getElementById("net-upload").textContent   = data.upload_gb   + " GB";
+    document.getElementById("net-download").textContent = data.download_gb + " GB";
 
     // ── Recording Status ───────────────────────────────────────────────
-    const recordingCard = document.querySelector("#recording-card");
     const summary = data.recording_summary || { running: 0, error: 0, total_active: 0 };
     const activeSources = data.active_sources || [];
 
-    // Update main recording card (summary)
-    const statusElement = recordingCard.querySelector(".value");
-    const noteElement = recordingCard.querySelector(".note");
+    const bigStat = document.getElementById("rec-big");
+    const recNote = document.getElementById("rec-note");
 
     if (summary.total_active === 0) {
-      statusElement.textContent = "Idle";
-      noteElement.textContent = "No active recordings";
-      statusElement.classList.remove("status-active", "status-error");
-      statusElement.classList.add("status-idle");
+      bigStat.textContent = "Idle";
+      bigStat.className = "big-stat status-idle";
+      recNote.textContent = "No active recordings";
     } else {
-      statusElement.textContent = `${summary.running} Running`;
-      if (summary.error > 0) {
-        statusElement.textContent += ` / ${summary.error} Error`;
-      }
-      noteElement.textContent = `${summary.total_active} active schedule${summary.total_active > 1 ? 's' : ''}`;
-
-      statusElement.classList.remove("status-active", "status-idle", "status-error");
-      if (summary.error > 0) {
-        statusElement.classList.add("status-error");
-      } else {
-        statusElement.classList.add("status-active");
-      }
+      const dot = summary.error > 0
+        ? '<span class="rec-dot error"></span>'
+        : '<span class="rec-dot"></span>';
+      bigStat.innerHTML = dot + summary.running;
+      bigStat.className = "big-stat " + (summary.error > 0 ? "status-error" : "status-active");
+      recNote.textContent = summary.total_active + " active schedule" + (summary.total_active > 1 ? "s" : "")
+        + (summary.error > 0 ? ` · ${summary.error} error` : "");
     }
 
     // ── Right Sidebar: Detailed badges ─────────────────────────────────
@@ -193,22 +215,23 @@ async function updateDashboard() {
         rightbar.innerHTML += '<div class="status-section"><h4>Recording</h4>';
         running.forEach(s => {
           rightbar.innerHTML += `
-            <span class="status-badge running" title="${s.status_msg || 'Running normally'}">
-              ${s.name}
-            </span>`;
+            <div class="sidebar-source-row running" title="${s.status_msg || 'Running normally'}">
+              <span class="sidebar-dot running"></span>
+              <span class="sidebar-source-name">${s.name}</span>
+            </div>`;
         });
         rightbar.innerHTML += '</div>';
       }
 
-      // Error section
       const errors = activeSources.filter(s => s.status.toLowerCase() === 'error');
       if (errors.length > 0) {
-        rightbar.innerHTML += '<div class="status-section"><h4>Failed Schedules</h4>';
+        rightbar.innerHTML += '<div class="status-section"><h4>Failed</h4>';
         errors.forEach(s => {
           rightbar.innerHTML += `
-            <span class="status-badge error" title="${s.status_msg || 'Unknown error'}">
-              ${s.name}
-            </span>`;
+            <div class="sidebar-source-row error" title="${s.status_msg || 'Unknown error'}">
+              <span class="sidebar-dot error"></span>
+              <span class="sidebar-source-name">${s.name}</span>
+            </div>`;
         });
         rightbar.innerHTML += '</div>';
       }

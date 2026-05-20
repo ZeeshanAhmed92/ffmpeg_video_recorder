@@ -1,81 +1,109 @@
+/* ================================================================
+   FFDash — Schedule Grid
+   ================================================================ */
+
 .schedule {
-    display: grid;
-    grid-template-columns: 80px repeat(96, 1fr);
-    border: 1px solid #ccc;
-    user-select: none;
-    position: relative;
-    color: #eee;
-  }
+  display: grid;
+  grid-template-columns: 80px repeat(96, 1fr);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 8px;
+  overflow: hidden;
+  user-select: none;
+  position: relative;
+  color: #e2e8f0;
+}
 
-  .day {
-    background: #9f44b4;
-    border-top: 1px solid #bbb;
-    padding: 6px;
-    font-weight: bold;
-    font-size: 12px;
-  }
+.day {
+  background: #1e1e2a;
+  border-top: 1px solid rgba(255,255,255,0.06);
+  padding: 6px 8px;
+  font-weight: 700;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #94a3b8;
+  display: flex;
+  align-items: center;
+}
 
-  .slot {
-    border-left: 1px solid #aaa;
-    border-top: 1px solid #aaa;
-    height: 26px;
-    cursor: pointer;
-    position: relative;
-  }
+.slot {
+  border-left: 1px solid rgba(255,255,255,0.05);
+  border-top: 1px solid rgba(255,255,255,0.05);
+  height: 26px;
+  cursor: pointer;
+  position: relative;
+  background: #111119;
+  transition: background 0.1s;
+}
+.slot:hover { background: rgba(139,92,246,0.12); }
 
-  .slot.selected {
-    background-color: #4caf50;
-     border-left: 1px solid #fff;
-    border-top: 1px solid #fff;
-  }
+.slot.selected {
+  background: rgba(139,92,246,0.55);
+  border-left: 1px solid rgba(139,92,246,0.3);
+  border-top: 1px solid rgba(139,92,246,0.3);
+}
+.slot.selected:hover { background: rgba(139,92,246,0.65); }
 
-  .time-header {
-    font-size: 11px;
-    text-align: center;
-    border-left: 1px solid #ccc;
-    color: #eee;
-    padding: 5px 3px;
-    background: #9f44b4;
+.schedule.readonly .slot { cursor: default; }
+.schedule.readonly .slot:hover { background: #111119; }
+.schedule.readonly .slot.selected:hover { background: rgba(139,92,246,0.55); }
 
-  }
+.time-header {
+  font-size: 10px;
+  text-align: center;
+  border-left: 1px solid rgba(255,255,255,0.06);
+  color: #64748b;
+  padding: 5px 2px;
+  background: #16161e;
+  font-weight: 600;
+}
+.time-header.hour {
+  color: #94a3b8;
+  border-left: 1px solid rgba(255,255,255,0.1);
+}
 
- .selection-box {
-    position: fixed;
-    border: 1px dashed #4ea1ff;
-    background: rgba(78, 161, 255, 0.15);
-    pointer-events: none;
-    z-index: 9999;
-  }
+.selection-box {
+  position: fixed;
+  border: 1px dashed rgba(139,92,246,0.7);
+  background: rgba(139,92,246,0.1);
+  pointer-events: none;
+  z-index: 9999;
+  border-radius: 3px;
+}
 
-  .tooltip {
-     position: fixed;
-     z-index: 10000;
-    background: #222;
-    color: #fff;
-    padding: 4px 8px;
-    font-size: 12px;
-    border-radius: 4px;
-    pointer-events: none;
-    white-space: nowrap;
-    display: none;
-  }
+.tooltip {
+  position: fixed;
+  z-index: 10000;
+  background: #1e1e2a;
+  border: 1px solid rgba(255,255,255,0.1);
+  color: #e2e8f0;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+  pointer-events: none;
+  white-space: nowrap;
+  display: none;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.4);
+}
 
-  button {
-    margin-top: 15px;
-    padding: 8px 12px;
-  }
+.actions { display: flex; justify-content: flex-end; margin-top: 12px; }
 
-  #output {
-    margin-top: 15px;
-    white-space: pre;
-    background: #111;
-    color: #0f0;
-    padding: 10px;
-    max-height: 300px;
-    overflow: auto;
-  }
+#output {
+  margin-top: 15px;
+  white-space: pre;
+  background: #0b0b12;
+  color: #34d399;
+  padding: 12px;
+  max-height: 300px;
+  overflow: auto;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px solid rgba(255,255,255,0.06);
+}
 
-  .source-grid {
+/* Source selection cards */
+.source-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   gap: 8px;
@@ -84,56 +112,29 @@
 .source-card {
   display: flex;
   align-items: center;
-  gap: 5px;
-
-  padding: 9px 6px;
-  border: 1px solid #444;
-  border-radius: 6px;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid rgba(255,255,255,0.09);
+  border-radius: 8px;
   cursor: pointer;
-
-  background: #0c0c0c;
-  color: white;
-
-  transition: all 0.2s ease;
+  background: #16161e;
+  color: #f1f5f9;
+  font-weight: 600;
+  transition: all 0.18s ease;
+  font-size: 13.5px;
 }
-
-/* hide default radio */
+.source-card input[type="checkbox"],
 .source-card input[type="radio"] {
-  accent-color: #2196f3;   /* modern browsers */
+  accent-color: #8b5cf6;
   cursor: pointer;
 }
-
-/* hover */
-.source-card:hover {
-  border-color: #777;
-}
-
-/* selected card */
-.source-card:has(input[type="radio"]:checked) {
-  border-color: #2196f3;
-  box-shadow: 0 0 0 3px rgba(33,150,243,0.25);
-}
-
-/* text */
-.source-name {
-  font-size: 15px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-.actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 12px;
-}
-
-#saveBtn {
-  padding: 8px 16px;
-  font-size: 14px;
-}
-body.no-scroll {
-  overflow: hidden;
-}
-
+.source-card:hover { border-color: rgba(139,92,246,0.3); background: #1e1e2a; }
+.source-card:has(input:checked),
 .source-card.active {
-  background: #00fc7e6b;
+  border-color: rgba(139,92,246,0.5);
+  background: rgba(139,92,246,0.1);
+  box-shadow: 0 0 0 2px rgba(139,92,246,0.15);
 }
+.source-name { font-size: 13.5px; font-weight: 500; white-space: nowrap; }
+
+body.no-scroll { overflow: hidden; }

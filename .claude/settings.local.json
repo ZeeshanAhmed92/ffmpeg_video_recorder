@@ -29,7 +29,12 @@
       "Bash(curl -s -X DELETE \"http://127.0.0.1:5000/api/sources?id=173\")",
       "Bash(kill 32626)",
       "Bash(kill 32627)",
-      "Bash(sqlite3 app_database.db \".schema\")"
+      "Bash(sqlite3 app_database.db \".schema\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/home/mediaplanet/Projects/ffmpeg_video_recorder/app.py'\\).read\\(\\)\\); print\\('OK'\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/home/mediaplanet/Projects/ffmpeg_video_recorder/app.py'\\).read\\(\\)\\); print\\('app.py OK'\\)\")",
+      "Bash(sqlite3 /home/mediaplanet/Projects/ffmpeg_video_recorder/app_database.db \"SELECT id, name, record_folder_name FROM input_sources LIMIT 20;\")",
+      "Bash(python3)",
+      "Bash(sqlite3 /home/mediaplanet/Projects/ffmpeg_video_recorder/app_database.db \"SELECT key, value FROM settings;\")"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings"
