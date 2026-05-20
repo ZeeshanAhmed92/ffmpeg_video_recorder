@@ -2,6 +2,14 @@
 // Enforce 2-hour (7200 seconds) maximum gap
 const MAX_RANGE = 7200; // 2 hours in seconds
 
+function localDateStr() {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 
  function secondsToAmPm(sec) {
     sec = Math.max(0, Math.min(sec, 86400));
@@ -282,7 +290,7 @@ bottomPanel.innerHTML = `
   <div class="bottom-row top-row">
     <div class="control-group">
       <span class="control-label">Date</span>
-      <input type="date" id="date-picker" value="${new Date().toISOString().split('T')[0]}" />
+      <input type="date" id="date-picker" value="${localDateStr()}" />
     </div>
 
     <div class="control-group">
@@ -1104,7 +1112,20 @@ function selectChannel(liElement, sourceObj) {
   // Store globally
   window.selectedSource = sourceObj.record_folder_name;
 
-  // Load recordings for the selected source
+  // Auto-jump to the most recent date that has recordings for this source
+  autoLoadLatestDate(sourceObj.record_folder_name);
+}
+
+async function autoLoadLatestDate(source) {
+  try {
+    const res = await fetch(`/api/recording_dates?source=${encodeURIComponent(source)}`);
+    const dates = await res.json();
+    if (Array.isArray(dates) && dates.length > 0) {
+      document.getElementById('date-picker').value = dates[0]; // most recent first
+    }
+  } catch (e) {
+    console.warn('Could not fetch recording dates:', e);
+  }
   loadRecordingSlots();
 }
 

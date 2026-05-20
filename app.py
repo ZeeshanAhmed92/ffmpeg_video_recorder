@@ -1382,7 +1382,11 @@ def api_recording_slots():
         mtime_end = min(mtime_end, next_hour)
         if i + 1 < len(parsed_files):
             next_start = parsed_files[i + 1][3]
-            if next_start < mtime_end + GAP_THRESHOLD:
+            # Only use next file's start if it's within the same clock-hour.
+            # If the next file starts AFTER the hour boundary (e.g. 4:00:08 when
+            # next_hour=4:00:00), cap at next_hour so the slot doesn't pull in
+            # the next hour's full recording.
+            if next_start < mtime_end + GAP_THRESHOLD and next_start <= next_hour:
                 eff_end = next_start
             else:
                 eff_end = mtime_end
@@ -1390,13 +1394,23 @@ def api_recording_slots():
             eff_end = mtime_end
         file_data.append((fname, session_id, duration, start_sec, eff_end))
 
+    # --- Merge tiny boundary clips into the preceding slot ---
+    # FFmpeg cuts HLS segments at the nearest keyframe BEFORE the target duration,
+    # leaving a short orphan file (e.g. 1:59:56 → 2:00:00, only 4 seconds) right
+    # before each hour rotation. Fold these into the previous slot.
+    MIN_CLIP_SEC = 60
+    merged = []
+    for entry in file_data:
+        _, _, _, start_sec, eff_end = entry
+        if eff_end - start_sec < MIN_CLIP_SEC and merged:
+            # Extend the previous slot's end to absorb this tiny clip
+            pf, ps, pd, pstart, pend = merged[-1]
+            merged[-1] = (pf, ps, pd, pstart, max(pend, eff_end))
+        else:
+            merged.append(entry)
+    file_data = merged
+
     # --- One slot per file ---
-    # Each .ts file becomes its own slot. eff_end already reflects:
-    #   1) next file's start time (if files are back-to-back)
-    #   2) mtime-based actual end time
-    #   3) capped at the next hour boundary (hourly rotation always cuts there)
-    # This gives: chunk=1800 → "6:10-6:40", "6:40-7:00", "7:00-7:30" ...
-    #             chunk=3600 → "6:10-7:00", "7:00-8:00" ...
     result = []
     for fname, session_id, duration, start_sec, eff_end in file_data:
         result.append({
@@ -1408,6 +1422,28 @@ def api_recording_slots():
 
     logging.info(f"Generated {len(result)} slots for {source_filter} {date_filter}")
     return jsonify(result)
+
+@app.route("/api/recording_dates", methods=["GET"])
+def api_recording_dates():
+    """Return dates (YYYY-MM-DD) that have .ts recordings for a given source folder."""
+    recording_folder = get_setting("recording_folder", "RECORD")
+    source = request.args.get("source")
+    if not source:
+        return jsonify({"error": "Missing source"}), 400
+    source_folder = os.path.join(recording_folder, source)
+    if not os.path.isdir(source_folder):
+        return jsonify([])
+    dates = []
+    try:
+        for d in os.listdir(source_folder):
+            date_path = os.path.join(source_folder, d)
+            if os.path.isdir(date_path):
+                if any(f.endswith('.ts') for f in os.listdir(date_path)):
+                    dates.append(d)
+    except OSError:
+        pass
+    dates.sort(reverse=True)  # most recent first
+    return jsonify(dates)
 
 @app.route("/api/recordings", methods=["GET"])
 def api_recordings():

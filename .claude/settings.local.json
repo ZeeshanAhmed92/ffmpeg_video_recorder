@@ -34,7 +34,9 @@
       "Bash(python3 -c \"import ast; ast.parse\\(open\\('/home/mediaplanet/Projects/ffmpeg_video_recorder/app.py'\\).read\\(\\)\\); print\\('app.py OK'\\)\")",
       "Bash(sqlite3 /home/mediaplanet/Projects/ffmpeg_video_recorder/app_database.db \"SELECT id, name, record_folder_name FROM input_sources LIMIT 20;\")",
       "Bash(python3)",
-      "Bash(sqlite3 /home/mediaplanet/Projects/ffmpeg_video_recorder/app_database.db \"SELECT key, value FROM settings;\")"
+      "Bash(sqlite3 /home/mediaplanet/Projects/ffmpeg_video_recorder/app_database.db \"SELECT key, value FROM settings;\")",
+      "Bash(ffprobe -v error -show_streams -select_streams a -of default=noprint_wrappers=1 /home/mediaplanet/Projects/ffmpeg_video_recorder/recordings/IndiaTv/2026-05-19/178_3600_20-14-23.ts)",
+      "Bash(ffprobe -v error -show_streams -select_streams a -of default=noprint_wrappers=1 /home/mediaplanet/Projects/ffmpeg_video_recorder/recordings/Aajtak/2026-05-20/184_3600_01-00-06.ts)"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings"
