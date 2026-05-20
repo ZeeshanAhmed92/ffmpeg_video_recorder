@@ -1379,13 +1379,21 @@ def api_recording_slots():
     # Priority: 1) next file's start time, 2) mtime-based actual end, 3) configured duration
     # Always cap at the next hour boundary — hourly rotation guarantees a cut there.
     GAP_THRESHOLD = 60        # 1 min gap breaks continuity
+    now = datetime.now()
+    is_today = (now.strftime("%Y%m%d") == folder_date)
+    now_sec_in_day = now.hour * 3600 + now.minute * 60 + now.second
     file_data = []
+    last_idx = len(parsed_files) - 1
     for i, (fname, session_id, duration, start_sec, mtime_dur) in enumerate(parsed_files):
         # mtime-based end is more accurate than start + chunk_duration
         mtime_end = start_sec + mtime_dur if mtime_dur > 30 else start_sec + duration
         # Cap at next hour boundary (e.g. file starting at 23:00 caps at 86400 = midnight)
         next_hour = ((start_sec // 3600) + 1) * 3600
         mtime_end = min(mtime_end, next_hour)
+        # The latest file on today's date is still being written; mtime lags behind
+        # real time. Extend its end to "now" so the live chunk is always visible.
+        if i == last_idx and is_today:
+            mtime_end = max(mtime_end, min(now_sec_in_day, next_hour))
         if i + 1 < len(parsed_files):
             next_start = parsed_files[i + 1][3]
             # Only use next file's start if it's within the same clock-hour.
