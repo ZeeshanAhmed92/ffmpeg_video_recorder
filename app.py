@@ -39,6 +39,14 @@ recording_schedules = {}
 recording_lock = threading.Lock()
 
 
+# Recorded segment filename convention: HHMMSS.mp4 (clock time of segment start).
+# Seconds-granularity avoids same-minute file collisions on rapid restarts;
+# .mp4 is fragmented-MP4 (see start_recording's FFmpeg command).
+SEGMENT_EXT = ".mp4"
+SEGMENT_RE = re.compile(r"^(\d{6})\.mp4$")
+SEGMENT_TIME_FMT = "%H%M%S"
+
+
 # Thread-local storage for database connections
 thread_local = threading.local()
 
@@ -202,27 +210,6 @@ def stop_recording(schedule_data):
 
         # Remove from active list
         active_recordings.pop(source_id, None)
-
-    try:
-        scheduler.remove_job(f"hourly_chunk_{source_id}")
-    except Exception:
-        pass
-
-
-def rotate_hourly_chunk(source_id):
-    """Stop and immediately restart FFmpeg at the top of each hour for clean hour-boundary segment files."""
-    with recording_lock:
-        if source_id not in active_recordings:
-            return
-
-    info = recording_schedules.get(source_id)
-    if not info:
-        return
-    schedule_data, multi_day = info
-
-    logger.info(f"[HOURLY CHUNK] Rotating | source={schedule_data.get('source_name', source_id)}")
-    stop_recording(schedule_data)
-    start_recording(schedule_data, multiDay=multi_day)
 
 
 # ------------------- YouTube URL helpers -------------------
@@ -397,20 +384,21 @@ def start_recording(schedule_data,multiDay):
 
         # Fix display aspect ratio (metadata only, no transcode)
         *aspect_bsf,   # ← correct BSF injected based on codec
-        
 
-        # HLS settings
-        "-f", "hls",
-        "-hls_time", "7200",
-        "-hls_list_size", "0",
-        "-hls_playlist_type", "event",
-        "-hls_segment_type", "mpegts",
-        "-hls_flags", "program_date_time",
+
+        # Hourly fragmented-MP4 segments (playable while writing, self-contained).
+        # Filenames use HH:MM:SS so rapid restarts don't overwrite each other.
+        "-f", "segment",
+        "-segment_time", "3600",
+        "-segment_atclocktime", "1",
         "-reset_timestamps", "1",
+        "-segment_format", "mp4",
+        "-segment_format_options",
+        "movflags=+frag_keyframe+empty_moov+default_base_moof",
         "-strftime", "1",
         "-strftime_mkdir", "1",
-        "-hls_segment_filename", "%Y%m%d/%H%M.ts",
-        f"{source_id}_playlist.m3u8"
+        "-flush_packets", "1",
+        "%Y%m%d/%H%M%S.mp4",
     ]
 
     #GPU recording command
@@ -448,17 +436,17 @@ def start_recording(schedule_data,multiDay):
         "-af", "aresample=async=1",
 
         "-aspect", "16:9",
-        "-f", "hls",
-        "-hls_time", "7200",
-        "-hls_list_size", "0",
-        "-hls_playlist_type", "event",
-        "-hls_segment_type", "mpegts",
-        "-hls_flags", "program_date_time",
+        "-f", "segment",
+        "-segment_time", "3600",
+        "-segment_atclocktime", "1",
         "-reset_timestamps", "1",
+        "-segment_format", "mp4",
+        "-segment_format_options",
+        "movflags=+frag_keyframe+empty_moov+default_base_moof",
         "-strftime", "1",
         "-strftime_mkdir", "1",
-        "-hls_segment_filename", "%Y%m%d/%H%M.ts",
-        f"{source_id}_playlist.m3u8"
+        "-flush_packets", "1",
+        "%Y%m%d/%H%M%S.mp4",
     ]
 
     logging.info(f"🎬 Starting HLS recording for {source_url} "
@@ -488,18 +476,6 @@ def start_recording(schedule_data,multiDay):
         recording_schedules[source_id] = (schedule_data, multiDay)  
 
     update_recording_status_on_schedule_db(source_id,"running","Recording started successfully",pid=process.pid)
-
-    try:
-        scheduler.add_job(
-            rotate_hourly_chunk,
-            CronTrigger(minute=0),
-            args=[source_id],
-            id=f"hourly_chunk_{source_id}",
-            replace_existing=True,
-        )
-        logger.info(f"[HOURLY CHUNK] Scheduled | source={schedule_data.get('source_name', source_id)}")
-    except Exception as e:
-        logger.warning(f"[HOURLY CHUNK] Could not schedule: {e}")
 
 
 #--------------------schedule logic--------------------
@@ -766,13 +742,13 @@ def resume_running_recordings():
     logger.info("[STARTUP] All schedules loaded.")
 
 def is_recording_stalled(output_dir, max_idle_sec):
-    ts_files = glob.glob(os.path.join(output_dir, "**", "*.ts"), recursive=True)
+    seg_files = glob.glob(os.path.join(output_dir, "**", "*" + SEGMENT_EXT), recursive=True)
 
-    if not ts_files:
+    if not seg_files:
         return False  # stream may still be starting
 
-    latest_ts = max(ts_files, key=os.path.getmtime)
-    age = time.time() - os.path.getmtime(latest_ts)
+    latest = max(seg_files, key=os.path.getmtime)
+    age = time.time() - os.path.getmtime(latest)
 
     return age > max_idle_sec
 
@@ -1103,12 +1079,12 @@ def needs_transcoding(ts_file_path):
 # to improve the playlist generation time, use the duration on the filename itself, but cross verify ffprobe also give same.
 
 def parse_duration_from_filename(ts_file: str):
-    # Filename no longer encodes duration (format is now HHMM.ts); fall through to ffprobe.
+    # Filename encodes only the start time (HHMMSS), not duration — use ffprobe.
     return None
 
 def get_segment_duration(full_path: Path, ts_file: str, use_filename=True):
     """
-    Get duration of a .ts segment.
+    Get duration of a segment file.
     Priority:
       1. Parse from filename (fast)   → if use_filename=True and format matches
       2. Fall back to ffprobe (accurate but slow)
@@ -1137,11 +1113,10 @@ def get_segment_duration(full_path: Path, ts_file: str, use_filename=True):
 def generate_m3u8(date_folder_path, files, output_m3u8, thumbnail_path,rec_session_id):
     start_time = time.time()
 
-    # Sort files by timestamp in filename (HHMM)
-    # Format: HHMM.ts
+    # Sort files by timestamp in filename (HHMMSS.mp4)
     def extract_time(f):
         try:
-            return datetime.strptime(f.replace('.ts', ''), '%H%M')
+            return datetime.strptime(f.replace(SEGMENT_EXT, ''), SEGMENT_TIME_FMT)
         except Exception:
             return datetime.min
 
@@ -1256,19 +1231,17 @@ def serve_recording(filename):
 
 
 def serve_transcoded_playlist(full_path, filename):
-    """Modify m3u8 playlist to add transcode parameter to .ts files"""
+    """Modify m3u8 playlist to add transcode parameter to segment files"""
     with open(full_path, 'r') as f:
         content = f.read()
-    
-    # Get the directory path from filename for proper .ts file paths
+
     dir_path = os.path.dirname(filename)
-    
+
     lines = content.split('\n')
     modified_lines = []
-    
+
     for line in lines:
-        if line.strip().endswith('.ts'):
-            # Add transcode parameter to .ts file references
+        if line.strip().endswith(SEGMENT_EXT):
             modified_lines.append(f"{line}?transcode=true")
         else:
             modified_lines.append(line)
@@ -1334,25 +1307,22 @@ def api_recording_slots():
     if not os.path.exists(date_folder):
         return jsonify({"error": "Date folder not found"}), 404
 
-    # Find all .ts files
-    all_ts_files = [f for f in os.listdir(date_folder) if f.endswith('.ts')]
-    if not all_ts_files:
-        logging.info("No .ts files found")
+    all_segment_files = [f for f in os.listdir(date_folder) if f.endswith(SEGMENT_EXT)]
+    if not all_segment_files:
+        logging.info("No segment files found")
         return jsonify([])
 
-    # Filename pattern: HHMM.ts
-    pattern = re.compile(r"^(\d{4})\.ts$")
     parsed_files = []
     HOUR_SECS = 3600
 
-    for f in all_ts_files:
-        m = pattern.match(f)
+    for f in all_segment_files:
+        m = SEGMENT_RE.match(f)
         if not m:
             continue
         time_str = m.group(1)
         try:
-            t = datetime.strptime(time_str, "%H%M")
-            seconds = t.hour * 3600 + t.minute * 60
+            t = datetime.strptime(time_str, SEGMENT_TIME_FMT)
+            seconds = t.hour * 3600 + t.minute * 60 + t.second
             # Use file mtime as actual end-time proxy (reflects when recording stopped)
             try:
                 mtime = os.path.getmtime(os.path.join(date_folder, f))
@@ -1439,7 +1409,7 @@ def api_recording_slots():
 
 @app.route("/api/recording_dates", methods=["GET"])
 def api_recording_dates():
-    """Return dates (YYYY-MM-DD) that have .ts recordings for a given source folder."""
+    """Return dates (YYYY-MM-DD) that have recordings for a given source folder."""
     recording_folder = get_setting("recording_folder", "RECORD")
     source = request.args.get("source")
     if not source:
@@ -1452,7 +1422,7 @@ def api_recording_dates():
         for d in os.listdir(source_folder):
             date_path = os.path.join(source_folder, d)
             if os.path.isdir(date_path):
-                if any(f.endswith('.ts') for f in os.listdir(date_path)):
+                if any(f.endswith(SEGMENT_EXT) for f in os.listdir(date_path)):
                     dates.append(_from_folder_date(d))
     except OSError:
         pass
@@ -1462,7 +1432,7 @@ def api_recording_dates():
 
 def resegment_for_playback(date_folder, filtered_files, user_folder, user_session_id):
     """
-    Re-segment large .ts files into 10-second HLS chunks so the browser player
+    Re-segment large hourly segments into 10-second HLS chunks so the browser player
     can start playing immediately.  Video.js VHS stalls on segments > ~30 s
     because it must download + transmux the entire segment before MSE gets data.
     Uses ffmpeg -c copy (no re-encode), so a 1-hour file takes ~3-4 seconds.
@@ -1470,7 +1440,7 @@ def resegment_for_playback(date_folder, filtered_files, user_folder, user_sessio
     """
     def _extract_time(fname):
         try:
-            return datetime.strptime(fname.replace('.ts', ''), '%H%M')
+            return datetime.strptime(fname.replace(SEGMENT_EXT, ''), SEGMENT_TIME_FMT)
         except Exception:
             return datetime.min
 
@@ -1483,11 +1453,16 @@ def resegment_for_playback(date_folder, filtered_files, user_folder, user_sessio
     seg_pattern = str(user_folder / f"{user_session_id}_%04d.ts")
     output_m3u8 = user_folder / f"{user_session_id}_playlist.m3u8"
 
+    # Note: audio is re-encoded (cheap), not copied. The recording-side fragmented
+    # MP4 stores AAC without ADTS extradata, so `-c:a copy` to MPEG-TS produces
+    # silent/corrupt audio ("AAC bitstream not in ADTS format and extradata missing").
+    # Video is still stream-copied — no quality loss.
     if len(full_paths) == 1:
         cmd = [
             'ffmpeg', '-y',
             '-i', full_paths[0],
-            '-c', 'copy',
+            '-c:v', 'copy',
+            '-c:a', 'aac', '-b:a', '128k',
             '-f', 'hls',
             '-hls_time', '10',
             '-hls_list_size', '0',
@@ -1503,7 +1478,8 @@ def resegment_for_playback(date_folder, filtered_files, user_folder, user_sessio
             'ffmpeg', '-y',
             '-f', 'concat', '-safe', '0',
             '-i', str(concat_file),
-            '-c', 'copy',
+            '-c:v', 'copy',
+            '-c:a', 'aac', '-b:a', '128k',
             '-f', 'hls',
             '-hls_time', '10',
             '-hls_list_size', '0',
@@ -1545,21 +1521,18 @@ def api_recordings():
     # ---- user-specific temp folder ----
     user_folder = get_user_session_folder(user_session_id)
 
-    all_ts_files = [f for f in os.listdir(date_folder) if f.endswith('.ts')]
-    if not all_ts_files:
-        logging.info("No .ts files found")
+    all_segment_files = [f for f in os.listdir(date_folder) if f.endswith(SEGMENT_EXT)]
+    if not all_segment_files:
+        logging.info("No segment files found")
         return jsonify([])
 
-    # Parse filenames of format: HHMM.ts
-    pattern = re.compile(r"^(\d{4})\.ts$")
     parsed_files = []
-
-    for f in all_ts_files:
-        m = pattern.match(f)
+    for f in all_segment_files:
+        m = SEGMENT_RE.match(f)
         if not m:
             continue
         try:
-            t = datetime.strptime(m.group(1), "%H%M")
+            t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
             parsed_files.append((f, None, 3600, t))
         except ValueError:
             continue
@@ -1577,15 +1550,17 @@ def api_recordings():
     if to_sec is None:
         to_sec = 24 * 3600
 
-    start_time = datetime.strptime("00-00-00", "%H-%M-%S") + timedelta(seconds=from_sec)
-    end_time = datetime.strptime("00-00-00", "%H-%M-%S") + timedelta(seconds=to_sec)
+    logging.info(f"Filtering between {from_sec}s and {to_sec}s")
 
-    logging.info(f"Filtering between {start_time.time()} and {end_time.time()}")
+    # Include any file whose start time falls within [from_sec, to_sec) OR whose
+    # span [start, start+dur) overlaps the range. Compare in seconds-in-day so a
+    # to_sec of 86400 (end-of-day) doesn't wrap back to 00:00 via .time().
+    def _t_to_sec(t):
+        return t.hour * 3600 + t.minute * 60 + t.second
 
-    # Filter files within range
     filtered_files = [
         f for f, rec_session_id, dur, t in parsed_files
-        if start_time.time() <= t.time() <= end_time.time()
+        if _t_to_sec(t) < to_sec and _t_to_sec(t) + dur > from_sec
     ]
 
     if not filtered_files:
@@ -1620,7 +1595,7 @@ def api_recordings():
 def api_download_video():
     """
     Download combined video (MP4) for a given source, date, and time range.
-    Concatenates matching .ts files without re-encoding.
+    Concatenates matching segment files (transcoded for download).
     If the total duration exceeds the requested range, trims the last segment.
     """
     logging.info("=== /api/download_video called ===")
@@ -1641,26 +1616,24 @@ def api_download_video():
     if not os.path.exists(date_folder):
         return jsonify({"error": "Date folder not found"}), 404
 
-    all_ts_files = [f for f in os.listdir(date_folder) if f.endswith(".ts")]
-    if not all_ts_files:
-        return jsonify({"error": "No TS files found"}), 404
+    all_segment_files = [f for f in os.listdir(date_folder) if f.endswith(SEGMENT_EXT)]
+    if not all_segment_files:
+        return jsonify({"error": "No segment files found"}), 404
 
-    # File pattern: HHMM.ts
-    pattern = re.compile(r"^(\d{4})\.ts$")
     parsed_files = []
-    for f in all_ts_files:
-        m = pattern.match(f)
+    for f in all_segment_files:
+        m = SEGMENT_RE.match(f)
         if not m:
             continue
         try:
-            t = datetime.strptime(m.group(1), "%H%M")
-            start_sec = t.hour * 3600 + t.minute * 60
+            t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
+            start_sec = t.hour * 3600 + t.minute * 60 + t.second
             parsed_files.append((f, None, 3600, t, start_sec))
         except ValueError:
             continue
 
     if not parsed_files:
-        return jsonify({"error": "No valid TS files found"}), 404
+        return jsonify({"error": "No valid segment files found"}), 404
 
     parsed_files.sort(key=lambda x: x[4])  # Sort by start_sec (cumulative seconds from day start)
 
@@ -1703,7 +1676,7 @@ def api_download_video():
             concat_path = input_path
             is_temp = False
         else:
-            # Trim to temp .ts (fast, no re-encode)
+            # Trim to a temp copy (fast, no re-encode); preserves the .mp4 container.
             temp_ts = user_folder_path / f"tmp_clip_{f}"
             cmd_trim = ["ffmpeg", "-y"]
             if seek_sec > 0:
