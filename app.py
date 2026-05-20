@@ -142,6 +142,21 @@ def set_setting(key, value):
     execute_db("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
 
 
+def _to_folder_date(date_str):
+    # FFmpeg writes segments under YYYYMMDD folders; the frontend's <input type="date">
+    # uses YYYY-MM-DD. Translate at the API boundary so the on-disk layout doesn't
+    # need a migration.
+    if date_str and len(date_str) == 10 and date_str[4] == "-" and date_str[7] == "-":
+        return date_str.replace("-", "")
+    return date_str
+
+
+def _from_folder_date(folder_name):
+    if folder_name and len(folder_name) == 8 and folder_name.isdigit():
+        return f"{folder_name[:4]}-{folder_name[4:6]}-{folder_name[6:]}"
+    return folder_name
+
+
 def update_recording_status_on_schedule_db(source_id, status, msg="", pid=0):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
@@ -1314,7 +1329,8 @@ def api_recording_slots():
     if not source_filter or not date_filter:
         return jsonify({"error": "Missing source or date"}), 400
 
-    date_folder = os.path.join(recording_folder, source_filter, date_filter)
+    folder_date = _to_folder_date(date_filter)
+    date_folder = os.path.join(recording_folder, source_filter, folder_date)
     if not os.path.exists(date_folder):
         return jsonify({"error": "Date folder not found"}), 404
 
@@ -1341,7 +1357,7 @@ def api_recording_slots():
             try:
                 mtime = os.path.getmtime(os.path.join(date_folder, f))
                 mtime_dt = datetime.fromtimestamp(mtime)
-                if mtime_dt.strftime("%Y%m%d") == date_filter:
+                if mtime_dt.strftime("%Y%m%d") == folder_date:
                     mtime_sec = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
                     mtime_dur = max(0, min(mtime_sec - seconds, HOUR_SECS))
                 else:
@@ -1429,7 +1445,7 @@ def api_recording_dates():
             date_path = os.path.join(source_folder, d)
             if os.path.isdir(date_path):
                 if any(f.endswith('.ts') for f in os.listdir(date_path)):
-                    dates.append(d)
+                    dates.append(_from_folder_date(d))
     except OSError:
         pass
     dates.sort(reverse=True)  # most recent first
@@ -1512,7 +1528,8 @@ def api_recordings():
         logging.warning("Missing source or date")
         return jsonify({"error": "Missing source or date"}), 400
 
-    date_folder = os.path.join(recording_folder, source_filter, date_filter)
+    folder_date = _to_folder_date(date_filter)
+    date_folder = os.path.join(recording_folder, source_filter, folder_date)
     if not os.path.exists(date_folder):
         logging.warning(f"Date folder not found: {date_folder}")
         return jsonify({"error": "Date folder not found"}), 404
@@ -1611,7 +1628,8 @@ def api_download_video():
     if not source_filter or not date_filter:
         return jsonify({"error": "Missing source or date"}), 400
 
-    date_folder = os.path.join(recording_folder, source_filter, date_filter)
+    folder_date = _to_folder_date(date_filter)
+    date_folder = os.path.join(recording_folder, source_filter, folder_date)
     if not os.path.exists(date_folder):
         return jsonify({"error": "Date folder not found"}), 404
 
