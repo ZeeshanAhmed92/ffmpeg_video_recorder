@@ -601,7 +601,7 @@ try {
  
     // Determine playlist URL based on transcode requirement
     let playlistUrl = recordings[0].playlist_url;
-    
+
     if (recordings[0].transcode) {
       // Add transcode parameter to playlist URL
       playlistUrl = `${recordings[0].playlist_url}?transcode=true`;
@@ -609,11 +609,14 @@ try {
     } else {
       overlay.setMessage(`▶️ Playing recording from ${recordings[0].from_time}`);
     }
-    
-    // Load recording into player
+
+    // Server picks between direct MP4 (single-file slot, instant load) and HLS
+    // (multi-file concat). Fall back to HLS mime if the server didn't say.
+    const mimeType = recordings[0].type || 'application/x-mpegURL';
+
     window.player.src({
       src: playlistUrl,
-      type: 'application/x-mpegURL'
+      type: mimeType,
     });
     
     window.player.play();

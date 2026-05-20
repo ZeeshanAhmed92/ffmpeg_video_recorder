@@ -1432,11 +1432,13 @@ def api_recording_dates():
 
 def resegment_for_playback(date_folder, filtered_files, user_folder, user_session_id):
     """
-    Re-segment large hourly segments into 10-second HLS chunks so the browser player
-    can start playing immediately.  Video.js VHS stalls on segments > ~30 s
-    because it must download + transmux the entire segment before MSE gets data.
-    Uses ffmpeg -c copy (no re-encode), so a 1-hour file takes ~3-4 seconds.
-    Returns (m3u8_path, from_time_str, to_time_str).
+    Concat multiple hourly segments and re-mux into 10-second HLS chunks for the
+    player. Audio is re-encoded (cheap) because fmp4 AAC lacks ADTS extradata
+    needed for the MPEG-TS muxer; video is stream-copied (no quality loss).
+
+    Runs ffmpeg in the background and returns as soon as the playlist has the
+    first few chunks ready — the player starts playback while ffmpeg keeps
+    appending. Returns (m3u8_path, from_time_str, to_time_str).
     """
     def _extract_time(fname):
         try:
@@ -1456,43 +1458,47 @@ def resegment_for_playback(date_folder, filtered_files, user_folder, user_sessio
     seg_pattern = str(user_folder / f"{user_session_id}_{seed}_%04d.ts")
     output_m3u8 = user_folder / f"{user_session_id}_{seed}_playlist.m3u8"
 
-    # Note: audio is re-encoded (cheap), not copied. The recording-side fragmented
-    # MP4 stores AAC without ADTS extradata, so `-c:a copy` to MPEG-TS produces
-    # silent/corrupt audio ("AAC bitstream not in ADTS format and extradata missing").
-    # Video is still stream-copied — no quality loss.
-    if len(full_paths) == 1:
-        cmd = [
-            'ffmpeg', '-y',
-            '-i', full_paths[0],
-            '-c:v', 'copy',
-            '-c:a', 'aac', '-b:a', '128k',
-            '-f', 'hls',
-            '-hls_time', '10',
-            '-hls_list_size', '0',
-            '-hls_segment_filename', seg_pattern,
-            str(output_m3u8)
-        ]
-    else:
-        concat_file = user_folder / f"{user_session_id}_concat.txt"
-        with open(concat_file, 'w') as cf:
-            for p in full_paths:
-                cf.write(f"file '{p}'\n")
-        cmd = [
-            'ffmpeg', '-y',
-            '-f', 'concat', '-safe', '0',
-            '-i', str(concat_file),
-            '-c:v', 'copy',
-            '-c:a', 'aac', '-b:a', '128k',
-            '-f', 'hls',
-            '-hls_time', '10',
-            '-hls_list_size', '0',
-            '-hls_segment_filename', seg_pattern,
-            str(output_m3u8)
-        ]
+    concat_file = user_folder / f"{user_session_id}_{seed}_concat.txt"
+    with open(concat_file, 'w') as cf:
+        for p in full_paths:
+            cf.write(f"file '{p}'\n")
+
+    cmd = [
+        'ffmpeg', '-y',
+        '-f', 'concat', '-safe', '0',
+        '-i', str(concat_file),
+        '-c:v', 'copy',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-f', 'hls',
+        '-hls_time', '10',
+        '-hls_list_size', '0',
+        '-hls_flags', 'temp_file',
+        '-hls_segment_filename', seg_pattern,
+        str(output_m3u8),
+    ]
 
     t0 = time.time()
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-    logger.info(f"Re-segmented {len(sorted_files)} file(s) into 10-s chunks in {time.time()-t0:.2f}s")
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # Wait only until the playlist exists and has a couple of segments — ffmpeg
+    # keeps appending in the background; the player picks up new chunks as the
+    # playlist updates.
+    READY_CHUNKS = 2
+    STARTUP_TIMEOUT = 30.0
+    while time.time() - t0 < STARTUP_TIMEOUT:
+        if output_m3u8.exists():
+            try:
+                with open(output_m3u8) as pf:
+                    content = pf.read()
+                if content.count('#EXTINF:') >= READY_CHUNKS:
+                    break
+            except OSError:
+                pass
+        time.sleep(0.1)
+    logger.info(
+        f"Re-segment ready in {time.time()-t0:.2f}s "
+        f"({len(sorted_files)} input file(s); ffmpeg continues in background)"
+    )
 
     return output_m3u8, from_time, to_time
 
@@ -1570,7 +1576,30 @@ def api_recordings():
         logging.info("No files found in selected range")
         return jsonify([])
 
-    # Re-segment into 10-second chunks so Video.js VHS can start playing immediately
+    # Fast path: a slot maps 1:1 to a recorded file, so the common case is a
+    # single MP4. Stream it directly — browsers play our fragmented MP4 natively
+    # via Range requests, no ffmpeg work needed.
+    if len(filtered_files) == 1:
+        fname = filtered_files[0]
+        m = SEGMENT_RE.match(fname)
+        from_time = datetime.strptime(m.group(1), SEGMENT_TIME_FMT).strftime('%H:%M:%S') if m else None
+        try:
+            to_time = datetime.fromtimestamp(
+                os.path.getmtime(os.path.join(date_folder, fname))
+            ).strftime('%H:%M:%S')
+        except OSError:
+            to_time = None
+        rel_mp4 = Path(date_folder, fname).relative_to(Path(recording_folder)).as_posix()
+        return jsonify([{
+            "playlist_url": f"/recordings_rout/{rel_mp4}",
+            "from_time": from_time,
+            "to_time": to_time,
+            "transcode": False,
+            "type": "video/mp4",
+        }])
+
+    # Multi-file slot: concat + progressive HLS (ffmpeg keeps appending in the
+    # background; we return as soon as the first couple of chunks exist).
     try:
         output_m3u8, from_time, to_time = resegment_for_playback(
             date_folder, filtered_files, user_folder, user_session_id
@@ -1589,7 +1618,8 @@ def api_recordings():
         "playlist_url": playlist_url,
         "from_time": from_time,
         "to_time": to_time,
-        "transcode": False
+        "transcode": False,
+        "type": "application/x-mpegURL",
     }]
 
     return jsonify(result)
