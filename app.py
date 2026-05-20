@@ -1450,8 +1450,11 @@ def resegment_for_playback(date_folder, filtered_files, user_folder, user_sessio
     from_time = _extract_time(sorted_files[0]).strftime('%H:%M:%S') if sorted_files else None
     to_time   = _extract_time(sorted_files[-1]).strftime('%H:%M:%S') if sorted_files else None
 
-    seg_pattern = str(user_folder / f"{user_session_id}_%04d.ts")
-    output_m3u8 = user_folder / f"{user_session_id}_playlist.m3u8"
+    # Per-call seed so each slot click yields fresh URLs — otherwise the browser
+    # and hls.js cache slot N's chunks and replay them when slot N+1 is picked.
+    seed = f"{int(time.time()*1000):x}"
+    seg_pattern = str(user_folder / f"{user_session_id}_{seed}_%04d.ts")
+    output_m3u8 = user_folder / f"{user_session_id}_{seed}_playlist.m3u8"
 
     # Note: audio is re-encoded (cheap), not copied. The recording-side fragmented
     # MP4 stores AAC without ADTS extradata, so `-c:a copy` to MPEG-TS produces
@@ -1552,15 +1555,15 @@ def api_recordings():
 
     logging.info(f"Filtering between {from_sec}s and {to_sec}s")
 
-    # Include any file whose start time falls within [from_sec, to_sec) OR whose
-    # span [start, start+dur) overlaps the range. Compare in seconds-in-day so a
-    # to_sec of 86400 (end-of-day) doesn't wrap back to 00:00 via .time().
+    # Each slot maps 1:1 to a file (its from_sec == the file's start), so include
+    # only files whose start falls in [from_sec, to_sec). Integer-second compare
+    # avoids the .time() midnight-wrap that hid end-of-day files before.
     def _t_to_sec(t):
         return t.hour * 3600 + t.minute * 60 + t.second
 
     filtered_files = [
         f for f, rec_session_id, dur, t in parsed_files
-        if _t_to_sec(t) < to_sec and _t_to_sec(t) + dur > from_sec
+        if from_sec <= _t_to_sec(t) < to_sec
     ]
 
     if not filtered_files:
