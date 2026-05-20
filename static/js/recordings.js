@@ -205,10 +205,9 @@ window.skip_duration = skipDuration;
 
     if (tech && tech.vhs) {
         tech.vhs.xhr.beforeRequest = function (opt) {
-            opt.timeout = 250;  // lower fetch stall time
+            delete opt.timeout;  // no timeout — large .ts files need time to download
             return opt;
         };
-
     }
 });
 

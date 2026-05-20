@@ -1445,6 +1445,65 @@ def api_recording_dates():
     dates.sort(reverse=True)  # most recent first
     return jsonify(dates)
 
+
+def resegment_for_playback(date_folder, filtered_files, user_folder, user_session_id):
+    """
+    Re-segment large .ts files into 10-second HLS chunks so the browser player
+    can start playing immediately.  Video.js VHS stalls on segments > ~30 s
+    because it must download + transmux the entire segment before MSE gets data.
+    Uses ffmpeg -c copy (no re-encode), so a 1-hour file takes ~3-4 seconds.
+    Returns (m3u8_path, from_time_str, to_time_str).
+    """
+    def _extract_time(fname):
+        try:
+            return datetime.strptime(fname.split('_')[2].replace('.ts', ''), '%H-%M-%S')
+        except Exception:
+            return datetime.min
+
+    sorted_files = sorted(filtered_files, key=_extract_time)
+    full_paths   = [os.path.join(date_folder, f) for f in sorted_files]
+
+    from_time = _extract_time(sorted_files[0]).strftime('%H:%M:%S') if sorted_files else None
+    to_time   = _extract_time(sorted_files[-1]).strftime('%H:%M:%S') if sorted_files else None
+
+    seg_pattern = str(user_folder / f"{user_session_id}_%04d.ts")
+    output_m3u8 = user_folder / f"{user_session_id}_playlist.m3u8"
+
+    if len(full_paths) == 1:
+        cmd = [
+            'ffmpeg', '-y',
+            '-i', full_paths[0],
+            '-c', 'copy',
+            '-f', 'hls',
+            '-hls_time', '10',
+            '-hls_list_size', '0',
+            '-hls_segment_filename', seg_pattern,
+            str(output_m3u8)
+        ]
+    else:
+        concat_file = user_folder / f"{user_session_id}_concat.txt"
+        with open(concat_file, 'w') as cf:
+            for p in full_paths:
+                cf.write(f"file '{p}'\n")
+        cmd = [
+            'ffmpeg', '-y',
+            '-f', 'concat', '-safe', '0',
+            '-i', str(concat_file),
+            '-c', 'copy',
+            '-f', 'hls',
+            '-hls_time', '10',
+            '-hls_list_size', '0',
+            '-hls_segment_filename', seg_pattern,
+            str(output_m3u8)
+        ]
+
+    t0 = time.time()
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    logger.info(f"Re-segmented {len(sorted_files)} file(s) into 10-s chunks in {time.time()-t0:.2f}s")
+
+    return output_m3u8, from_time, to_time
+
+
 @app.route("/api/recordings", methods=["GET"])
 def api_recordings():
     """List recordings filtered by source, date, and optional time range."""
@@ -1519,36 +1578,26 @@ def api_recordings():
         logging.info("No files found in selected range")
         return jsonify([])
 
-    # Take rec_session_id from the first file (or remove grouping logic if not needed)
-    rec_session_id = parsed_files[0][1]
-
-    # Playlist and thumbnail paths
-    output_m3u8      = user_folder / f"{user_session_id}_playlist.m3u8"
-    output_thumbnail = os.path.join(date_folder, f"{rec_session_id}_thumbnail.jpg")
-
-    # Generate playlist
+    # Re-segment into 10-second chunks so Video.js VHS can start playing immediately
     try:
-        from_time, to_time, transcode = generate_m3u8(date_folder, filtered_files, output_m3u8, output_thumbnail, rec_session_id)
+        output_m3u8, from_time, to_time = resegment_for_playback(
+            date_folder, filtered_files, user_folder, user_session_id
+        )
     except Exception as e:
-        logging.error(f"Failed to generate playlist: {e}")
+        logging.error(f"Failed to re-segment for playback: {e}")
         return jsonify({"error": "Failed to generate playlist"}), 500
 
     logging.info(f"Generated playlist: {output_m3u8}")
 
     project_root = Path.cwd()
-
-    # Playlist: user_data/... → inside project_root
     rel_m3u8 = Path(output_m3u8).relative_to(project_root).as_posix()
     playlist_url = f"/recordings_rout/{rel_m3u8}"
 
-  
-    
     result = [{
         "playlist_url": playlist_url,
-        #"thumbnail_url": thumbnail_url,
         "from_time": from_time,
         "to_time": to_time,
-        "transcode": transcode
+        "transcode": False
     }]
 
     return jsonify(result)
