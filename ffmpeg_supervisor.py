@@ -37,8 +37,12 @@ def _backoff_delay(attempt: int) -> float:
 
 
 # ── Per-source restart state ─────────────────────────────────────────────────
-# {source_id: {"count": int, "next_retry_at": float, "started_at": float}}
+# {source_id: {"count": int, "next_retry_at": float, "started_at": float,
+#              "gave_up_at": float}}
 _restart_state: dict = {}
+
+# Track sources already warned about MAX_RESTARTS this app session (suppress repeat warnings)
+_max_restarts_warned: set = set()
 
 
 def _record_crash(source_id: str) -> tuple[int, float]:
@@ -60,6 +64,8 @@ def _record_crash(source_id: str) -> tuple[int, float]:
     next_retry_at  = now + delay
     state["count"] += 1
     state["next_retry_at"] = next_retry_at
+    if state["count"] >= MAX_RESTARTS:
+        state["gave_up_at"] = now
     _restart_state[source_id] = state
 
     logger.warning(
@@ -80,6 +86,7 @@ def _mark_started(source_id: str):
 def _clear_restart_state(source_id: str):
     """Clean stop — wipe all failure history."""
     _restart_state.pop(source_id, None)
+    _max_restarts_warned.discard(source_id)
 
 
 # ── Schedule gap checker ─────────────────────────────────────────────────────
@@ -155,11 +162,29 @@ def _gap_checker(active_recordings, recording_schedules, recording_lock,
                 retry_at   = state.get("next_retry_at", 0)
 
                 if attempt >= MAX_RESTARTS:
-                    logger.warning(
-                        "[GAP-CHECK] %s should be recording but hit MAX_RESTARTS — skipping",
-                        source_id,
-                    )
-                    continue
+                    # Reset if gave_up_at is from a previous slot (>= 1 hour ago),
+                    # so the source gets fresh attempts in each new schedule window.
+                    gave_up_at = state.get("gave_up_at", 0)
+                    if time.time() - gave_up_at >= 3600:
+                        logger.info(
+                            "[GAP-CHECK] %s hit MAX_RESTARTS in a previous window — resetting for new attempt",
+                            source_id,
+                        )
+                        _clear_restart_state(source_id)
+                        # fall through to restart logic below
+                    else:
+                        if source_id not in _max_restarts_warned:
+                            logger.warning(
+                                "[GAP-CHECK] %s hit MAX_RESTARTS — will retry in a new schedule window",
+                                source_id,
+                            )
+                            _max_restarts_warned.add(source_id)
+                        else:
+                            logger.debug(
+                                "[GAP-CHECK] %s still at MAX_RESTARTS — skipping",
+                                source_id,
+                            )
+                        continue
 
                 if time.time() < retry_at:
                     remaining = retry_at - time.time()
