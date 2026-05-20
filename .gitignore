@@ -16,3 +16,5 @@ RECORD/
 
 # Video files
 *.ts
+
+venv/

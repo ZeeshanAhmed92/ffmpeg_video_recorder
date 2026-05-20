@@ -338,12 +338,12 @@ def start_recording(schedule_data,multiDay):
     tomorrow = today + timedelta(days=1)
 
     # Always create today's folder (safe)
-    today_folder = os.path.join(source_folder, today.strftime("%Y-%m-%d"))
+    today_folder = os.path.join(source_folder, today.strftime("%Y%m%d"))
     os.makedirs(today_folder, exist_ok=True)
 
     # Pre-create tomorrow's folder IF recording ends on or after tomorrow
     if multiDay:
-        tomorrow_folder = os.path.join(source_folder, tomorrow.strftime("%Y-%m-%d"))
+        tomorrow_folder = os.path.join(source_folder, tomorrow.strftime("%Y%m%d"))
         os.makedirs(tomorrow_folder, exist_ok=True)
         logging.info(f"Pre-created tomorrow's folder: {tomorrow_folder}")
     
@@ -369,8 +369,9 @@ def start_recording(schedule_data,multiDay):
         "-nostdin",
         "-y",
         "-timeout", "10000000", #10 sec timeout
-        "-analyzeduration", "10000000",
-        "-probesize", "10000000",
+        "-fflags", "+discardcorrupt",
+        "-analyzeduration", "2000000",
+        "-probesize", "1000000",
         "-i", ingest_url,
 
         
@@ -385,26 +386,27 @@ def start_recording(schedule_data,multiDay):
 
         # HLS settings
         "-f", "hls",
-        "-hls_time", duration,
+        "-hls_time", "7200",
         "-hls_list_size", "0",
         "-hls_playlist_type", "event",
         "-hls_segment_type", "mpegts",
-        "-hls_flags", "independent_segments+program_date_time",
+        "-hls_flags", "program_date_time",
         "-reset_timestamps", "1",
         "-strftime", "1",
         "-strftime_mkdir", "1",
-        "-hls_segment_filename", f"%Y-%m-%d/{source_id}_{duration}_%H-%M-%S.ts",
+        "-hls_segment_filename", "%Y%m%d/%H%M.ts",
         f"{source_id}_playlist.m3u8"
     ]
-    
+
     #GPU recording command
     cmd_gpu_rec = [
         "ffmpeg",
         "-nostdin",
         "-y",
         "-timeout", "5000000",
+        "-fflags", "+discardcorrupt",
         "-analyzeduration", "1000000",
-        "-probesize", "1000000",
+        "-probesize", "500000",
         "-i", source_url,
         "-vf",
         "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
@@ -432,15 +434,15 @@ def start_recording(schedule_data,multiDay):
 
         "-aspect", "16:9",
         "-f", "hls",
-        "-hls_time", duration,
+        "-hls_time", "7200",
         "-hls_list_size", "0",
         "-hls_playlist_type", "event",
         "-hls_segment_type", "mpegts",
-        "-hls_flags", "independent_segments+program_date_time",
+        "-hls_flags", "program_date_time",
         "-reset_timestamps", "1",
         "-strftime", "1",
         "-strftime_mkdir", "1",
-        "-hls_segment_filename", f"%Y-%m-%d/{source_id}_{duration}_%H-%M-%S.ts",
+        "-hls_segment_filename", "%Y%m%d/%H%M.ts",
         f"{source_id}_playlist.m3u8"
     ]
 
@@ -1086,17 +1088,7 @@ def needs_transcoding(ts_file_path):
 # to improve the playlist generation time, use the duration on the filename itself, but cross verify ffprobe also give same.
 
 def parse_duration_from_filename(ts_file: str):
-    """
-    Extract duration (in seconds) from filename like: 1_10_07-01-21.ts
-    Returns float seconds or None if not parseable
-    """
-    # Match pattern: anything_duration_timestamp.ts
-    match = re.search(r'_(\d+)_[\d-]+\.ts$', ts_file)
-    if match:
-        try:
-            return float(match.group(1))
-        except ValueError:
-            return None
+    # Filename no longer encodes duration (format is now HHMM.ts); fall through to ffprobe.
     return None
 
 def get_segment_duration(full_path: Path, ts_file: str, use_filename=True):
@@ -1130,13 +1122,11 @@ def get_segment_duration(full_path: Path, ts_file: str, use_filename=True):
 def generate_m3u8(date_folder_path, files, output_m3u8, thumbnail_path,rec_session_id):
     start_time = time.time()
 
-    # Sort files by timestamp in filename (HH-MM-SS)
-    # Format: session_duration_HH-MM-SS.ts
+    # Sort files by timestamp in filename (HHMM)
+    # Format: HHMM.ts
     def extract_time(f):
         try:
-            parts = f.split('_')
-            time_part = parts[2].replace('.ts', '')  # 3rd part = HH-MM-SS
-            return datetime.strptime(time_part, '%H-%M-%S')
+            return datetime.strptime(f.replace('.ts', ''), '%H%M')
         except Exception:
             return datetime.min
 
@@ -1334,31 +1324,31 @@ def api_recording_slots():
         logging.info("No .ts files found")
         return jsonify([])
 
-    # Example filename pattern: 1_300_00-00-00.ts  (sessionId_duration_HH-MM-SS.ts)
-    pattern = re.compile(r"(\d+)_(\d+)_([\d-]+)\.ts")
+    # Filename pattern: HHMM.ts
+    pattern = re.compile(r"^(\d{4})\.ts$")
     parsed_files = []
+    HOUR_SECS = 3600
 
     for f in all_ts_files:
         m = pattern.match(f)
         if not m:
             continue
-        session_id, duration, time_str = m.groups()
+        time_str = m.group(1)
         try:
-            t = datetime.strptime(time_str, "%H-%M-%S")
-            seconds = t.hour * 3600 + t.minute * 60 + t.second
+            t = datetime.strptime(time_str, "%H%M")
+            seconds = t.hour * 3600 + t.minute * 60
             # Use file mtime as actual end-time proxy (reflects when recording stopped)
             try:
                 mtime = os.path.getmtime(os.path.join(date_folder, f))
                 mtime_dt = datetime.fromtimestamp(mtime)
-                if mtime_dt.strftime("%Y-%m-%d") == date_filter:
+                if mtime_dt.strftime("%Y%m%d") == date_filter:
                     mtime_sec = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
-                    # Must be after start and not exceed configured duration
-                    mtime_dur = max(0, min(mtime_sec - seconds, int(duration)))
+                    mtime_dur = max(0, min(mtime_sec - seconds, HOUR_SECS))
                 else:
-                    mtime_dur = int(duration)
+                    mtime_dur = HOUR_SECS
             except OSError:
-                mtime_dur = int(duration)
-            parsed_files.append((f, int(session_id), int(duration), seconds, mtime_dur))
+                mtime_dur = HOUR_SECS
+            parsed_files.append((f, 0, HOUR_SECS, seconds, mtime_dur))
         except ValueError:
             continue
 
@@ -1456,7 +1446,7 @@ def resegment_for_playback(date_folder, filtered_files, user_folder, user_sessio
     """
     def _extract_time(fname):
         try:
-            return datetime.strptime(fname.split('_')[2].replace('.ts', ''), '%H-%M-%S')
+            return datetime.strptime(fname.replace('.ts', ''), '%H%M')
         except Exception:
             return datetime.min
 
@@ -1535,18 +1525,17 @@ def api_recordings():
         logging.info("No .ts files found")
         return jsonify([])
 
-    # Parse filenames of format: session_duration_HH-MM-SS.ts
-    pattern = re.compile(r"(\d+)_(\d+)_([\d-]+)\.ts")
+    # Parse filenames of format: HHMM.ts
+    pattern = re.compile(r"^(\d{4})\.ts$")
     parsed_files = []
 
     for f in all_ts_files:
         m = pattern.match(f)
         if not m:
             continue
-        rec_session_id, duration, time_str = m.groups()
         try:
-            t = datetime.strptime(time_str, "%H-%M-%S")
-            parsed_files.append((f, rec_session_id, int(duration), t))
+            t = datetime.strptime(m.group(1), "%H%M")
+            parsed_files.append((f, None, 3600, t))
         except ValueError:
             continue
 
@@ -1630,18 +1619,17 @@ def api_download_video():
     if not all_ts_files:
         return jsonify({"error": "No TS files found"}), 404
 
-    # File pattern: session_duration_HH-MM-SS.ts
-    pattern = re.compile(r"(\d+)_(\d+)_([\d-]+)\.ts")
+    # File pattern: HHMM.ts
+    pattern = re.compile(r"^(\d{4})\.ts$")
     parsed_files = []
     for f in all_ts_files:
         m = pattern.match(f)
         if not m:
             continue
-        rec_session_id, duration, time_str = m.groups()
         try:
-            t = datetime.strptime(time_str, "%H-%M-%S")
-            start_sec = t.hour * 3600 + t.minute * 60 + t.second
-            parsed_files.append((f, rec_session_id, int(duration), t, start_sec))
+            t = datetime.strptime(m.group(1), "%H%M")
+            start_sec = t.hour * 3600 + t.minute * 60
+            parsed_files.append((f, None, 3600, t, start_sec))
         except ValueError:
             continue
 
@@ -1658,8 +1646,6 @@ def api_download_video():
     target_duration = to_sec - from_sec
     if target_duration <= 0:
         return jsonify({"error": "Invalid time range"}), 400
-
-    rec_session_id = parsed_files[0][1]  # Assume shared across files
 
     selected_files = []  # List of (concat_path: str, clip_dur: int, is_temp: bool)
     total_duration = 0
@@ -1718,7 +1704,7 @@ def api_download_video():
 
     # Create concat list
     output_mp4 = user_folder_path / f"{source_filter}_{date_filter}_{from_sec}-{to_sec}.mp4"
-    concat_list_path = os.path.join(date_folder, f"{rec_session_id}_concat_list.txt")
+    concat_list_path = os.path.join(date_folder, "concat_list.txt")
     with open(concat_list_path, "w", encoding="utf-8") as concat_file:
         for concat_path, _, _ in selected_files:
             abs_path = os.path.abspath(concat_path)

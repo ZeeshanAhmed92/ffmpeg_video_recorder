@@ -72,7 +72,7 @@ def recycle_until_disk_ok(base_folder, max_percent=85):
             if not os.path.isdir(folder_path):
                 continue
             try:
-                folder_date = datetime.strptime(d, "%Y-%m-%d")
+                folder_date = datetime.strptime(d, "%Y%m%d")
                 date_folders.append((folder_date, folder_path))
             except ValueError:
                 continue
@@ -121,7 +121,7 @@ def daily_job():
     running_schedules = query_db("SELECT * FROM schedules WHERE status != 'completed'")
     today = datetime.now().date()
     tomorrow = today + timedelta(days=1)
-    tomorrow_str = tomorrow.strftime("%Y-%m-%d")
+    tomorrow_str = tomorrow.strftime("%Y%m%d")
     
     
     logger.info(f"Checking {len(running_schedules)} active schedules for tomorrow folder creation...")
