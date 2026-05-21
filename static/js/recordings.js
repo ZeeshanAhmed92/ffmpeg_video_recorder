@@ -141,14 +141,23 @@ window.skip_duration = skipDuration;
     window.player = null;
   }
 
-  // Initialize Video.js player
+  // Initialize Video.js player. We replace the default progress bar with a
+  // custom hour-long timeline rendered below the video (see mountHourTimeline).
+  // liveTracker thresholds are set to Infinity so the player NEVER auto-snaps
+  // the playhead to the live edge — otherwise our user-initiated seek-back
+  // on a live HLS source gets immediately yanked forward.
   const player = videojs('video-player', {
     fluid: false,
+    liveui: true,
+    liveTracker: {
+      trackingThreshold: Infinity,
+      liveTolerance: Infinity
+    },
     controlBar: {
       timeDivider: true,
       durationDisplay: true,
       currentTimeDisplay: true,
-      progressControl: true,
+      progressControl: false,
       fullscreenToggle: true,
       playbackRateMenuButton: true,
       skipButtons: {
@@ -483,7 +492,8 @@ function highlightCurrentlyPlayingSlotOnGallery(fromSec, toSec) {
   });
 }
 
-async function loadRecordingSlots() {
+async function loadRecordingSlots(opts = {}) {
+  // opts.silent=true → background refresh: don't disturb overlay/active card.
   const source = window.selectedSource;
   const date = document.getElementById('date-picker').value;
 
@@ -491,13 +501,18 @@ async function loadRecordingSlots() {
   const rightbar = document.querySelector('.rightbar');
 
   if (!source || !date) {
-    overlay.setMessage('⚠️ Please select source and date first');
-    rightbar.innerHTML = '<h3>Recording Slots</h3><p>Select source and date</p>';
+    if (!opts.silent) {
+      overlay.setMessage('⚠️ Please select source and date first');
+      rightbar.innerHTML = '<h3>Recording Slots</h3><p>Select source and date</p>';
+    }
+    stopLiveSlotPolling();
     return;
   }
 
-  overlay.setMessage('🔍 Loading recording slots...');
-  rightbar.innerHTML = '<h3>Recording Slots</h3><p>Loading...</p>';
+  if (!opts.silent) {
+    overlay.setMessage('🔍 Loading recording slots...');
+    rightbar.innerHTML = '<h3>Recording Slots</h3><p>Loading...</p>';
+  }
 
   try {
     const response = await fetch(
@@ -506,23 +521,77 @@ async function loadRecordingSlots() {
     const slots = await response.json();
 
     if (!Array.isArray(slots) || slots.length === 0) {
-      overlay.setMessage('❌ No slots found');
-      rightbar.innerHTML = '<h3>Recording Slots</h3><p>No slots found</p>';
+      if (!opts.silent) {
+        overlay.setMessage('❌ No slots found');
+        rightbar.innerHTML = '<h3>Recording Slots</h3><p>No slots found</p>';
+      }
+      stopLiveSlotPolling();
       return;
     }
 
-    overlay.setMessage(`✅ Found ${slots.length} slot(s)`);
-
-    // Sort by start time if available
+    // Sort by start time
     slots.sort((a, b) => (a.from_sec || 0) - (b.from_sec || 0));
 
-    // Build gallery
+    // Preserve which card is currently active across a silent refresh.
+    const activeFromSec = (() => {
+      const el = document.querySelector('.thumbnail-card.active');
+      if (!el) return null;
+      try { return JSON.parse(el.getAttribute('data-slot')).from_sec; }
+      catch { return null; }
+    })();
+
+    if (!opts.silent) {
+      overlay.setMessage(`✅ Found ${slots.length} slot(s)`);
+    }
+
     buildRecordingSlotsGallery(slots, rightbar);
 
+    if (activeFromSec !== null) {
+      document.querySelectorAll('.thumbnail-card').forEach(c => {
+        try {
+          const s = JSON.parse(c.getAttribute('data-slot'));
+          if (s.from_sec === activeFromSec) c.classList.add('active');
+        } catch {}
+      });
+    }
+
+    // Gallery rebuild wipes the trim section — re-mount it if we had clips.
+    if (typeof trimClips !== 'undefined' && trimClips.length > 0) {
+      updateTrimListUI();
+    }
+
+    // Refresh the mounted hour timeline so its yellow shrinks / green grows
+    // as the recording extends.
+    refreshActiveTimelineFromSlots(slots);
+
+    // Keep polling while any live slot is present so its end time keeps
+    // moving with wallclock.
+    if (slots.some(s => s.is_live)) {
+      startLiveSlotPolling();
+    } else {
+      stopLiveSlotPolling();
+    }
+
   } catch (error) {
-    overlay.setMessage(`❌ Error loading slots: ${error.message}`);
+    if (!opts.silent) {
+      overlay.setMessage(`❌ Error loading slots: ${error.message}`);
+      rightbar.innerHTML = '<h3>Recording Slots</h3><p>Error loading slots</p>';
+    }
     console.error('Slot load error:', error);
-    rightbar.innerHTML = '<h3>Recording Slots</h3><p>Error loading slots</p>';
+  }
+}
+
+function startLiveSlotPolling() {
+  if (window._liveSlotPollTimer) return;
+  window._liveSlotPollTimer = setInterval(() => {
+    loadRecordingSlots({ silent: true });
+  }, 10000);
+}
+
+function stopLiveSlotPolling() {
+  if (window._liveSlotPollTimer) {
+    clearInterval(window._liveSlotPollTimer);
+    window._liveSlotPollTimer = null;
   }
 }
 
@@ -535,16 +604,52 @@ function buildRecordingSlotsGallery(slots, container) {
     return date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'UTC' });
   }
 
+  // HH:MM:SS in 12-hour format — used for missing-segment ranges where second
+  // precision matters.
+  function formatTimePrecise(seconds) {
+    if (seconds == null || isNaN(seconds)) return '--:--:--';
+    return secondsToAmPm(seconds);
+  }
+
+  function formatDuration(seconds) {
+    seconds = Math.max(0, Math.round(seconds));
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    if (m && s) return `${m}m ${s}s`;
+    if (m) return `${m}m`;
+    return `${s}s`;
+  }
+
   slots.forEach(slot => {
     const start = formatTime(slot.from_sec);
     const end = formatTime(slot.to_sec);
+    const missing = slot.missing_sec || 0;
+    const gaps = Array.isArray(slot.gaps) ? slot.gaps : [];
+    const isLive = !!slot.is_live;
+
+    let missingHtml = '';
+    if (missing > 0) {
+      const gapsList = gaps.map(g =>
+        `<div class="gap-item">Missing: ${formatTimePrecise(g.from_sec)} → ${formatTimePrecise(g.to_sec)} (${formatDuration(g.to_sec - g.from_sec)})</div>`
+      ).join('');
+      missingHtml = `
+        <div class="slot-missing">⚠ ${formatDuration(missing)} missing</div>
+        ${gapsList}
+      `;
+    }
+
+    const liveBadge = isLive ? `<span class="live-badge">● LIVE</span>` : '';
+    const classes = ['thumbnail-card'];
+    if (missing > 0) classes.push('has-gaps');
+    if (isLive) classes.push('is-live');
 
     html += `
-      <div class="thumbnail-card" 
-           data-slot='${JSON.stringify(slot)}' 
+      <div class="${classes.join(' ')}"
+           data-slot='${JSON.stringify(slot)}'
            onclick="playSlotCliked(this)">
         <div class="time-info">
-          <span class="time-range">${start} - ${end}</span>
+          <span class="time-range">${start} - ${end} ${liveBadge}</span>
+          ${missingHtml}
         </div>
       </div>
     `;
@@ -552,6 +657,398 @@ function buildRecordingSlotsGallery(slots, container) {
 
   container.innerHTML = `<h3>Recording Slots</h3><div class="gallery">${html}</div>`;
 }
+
+/*--------------------- Hour Timeline (custom playbar) ---------------------*/
+const HOUR_SECS = 3600;
+
+// Wall-clock seconds within today, derived from local clock.
+function nowSecOfDay() {
+  const d = new Date();
+  return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+}
+
+// Returns [[from_w, to_w], ...] in wall-clock seconds — the recorded
+// (non-gap) intervals within the slot, sorted.
+function computeRecordedIntervals(slot) {
+  const out = [];
+  let cursor = slot.from_sec;
+  const gaps = (slot.gaps || []).slice().sort((a, b) => a.from_sec - b.from_sec);
+  for (const g of gaps) {
+    if (g.from_sec > cursor) out.push([cursor, g.from_sec]);
+    cursor = Math.max(cursor, g.to_sec);
+  }
+  if (cursor < slot.to_sec) out.push([cursor, slot.to_sec]);
+  return out;
+}
+
+function unmountHourTimeline() {
+  const el = document.getElementById('hour-timeline');
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+  if (window.player) {
+    ['_timelineTimeUpdateHandler',
+     '_timelineEndedHandler',
+     '_timelineDurChangeHandler'].forEach(k => {
+      if (window.player[k]) {
+        const evt = k === '_timelineTimeUpdateHandler' ? 'timeupdate'
+                  : k === '_timelineEndedHandler'      ? 'ended'
+                  : 'durationchange';
+        window.player.off(evt, window.player[k]);
+        window.player[k] = null;
+      }
+    });
+    window.player.timelineMeta = null;
+  }
+}
+
+function mountHourTimeline(slot, recording, player) {
+  const videoContainer = document.querySelector('.video-container');
+  if (!videoContainer) return;
+
+  let el = document.getElementById('hour-timeline');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'hour-timeline';
+    el.className = 'hour-timeline';
+    videoContainer.parentNode.insertBefore(el, videoContainer.nextSibling);
+  }
+
+  const hourStart = Math.floor(slot.from_sec / HOUR_SECS) * HOUR_SECS;
+  const hourEnd = hourStart + HOUR_SECS;
+
+  // The backend now hands us one source descriptor per recorded interval.
+  // Each is independently playable — clicking the bar finds the right source
+  // and swaps; reaching `ended` auto-advances to the next source (skipping
+  // gaps). If the slot is live and the recording's live HLS is available,
+  // the last source is the live HLS.
+  const sources = (recording.sources && recording.sources.length)
+    ? recording.sources.map(s => ({
+        wallStart: s.wallStart,
+        wallEnd:   s.wallEnd,
+        url:       s.url,
+        type:      s.type,
+        isLive:    !!s.isLive,
+      }))
+    : [{
+        wallStart: slot.from_sec,
+        wallEnd:   slot.to_sec,
+        url:       recording.playlist_url,
+        type:      recording.type || 'video/mp4',
+        isLive:    !!recording.is_live,
+      }];
+
+  player.timelineMeta = {
+    el,
+    slot,
+    hourStart,
+    hourEnd,
+    recordedIntervals: computeRecordedIntervals(slot),
+    sources,
+    currentSourceIdx: 0,
+    pendingSeekWall: null,
+  };
+
+  renderTimelineBands();
+  installTimelineHandlers(player);
+}
+
+function renderTimelineBands() {
+  const meta = window.player && window.player.timelineMeta;
+  if (!meta || !meta.el) return;
+
+  const { slot, hourStart, hourEnd } = meta;
+  meta.recordedIntervals = computeRecordedIntervals(slot);
+
+  const now = nowSecOfDay();
+  const bands = [];
+  const push = (kind, sW, eW) => { if (eW > sW) bands.push({ kind, sW, eW }); };
+
+  // Pre-slot: red filler from hour start to actual recording start.
+  push('red', hourStart, slot.from_sec);
+
+  // Walk recorded vs gap inside [from_sec, to_sec].
+  let cursor = slot.from_sec;
+  const gaps = (slot.gaps || []).slice().sort((a, b) => a.from_sec - b.from_sec);
+  for (const g of gaps) {
+    push('green', cursor, g.from_sec);
+    push('red',   g.from_sec, g.to_sec);
+    cursor = g.to_sec;
+  }
+  push('green', cursor, slot.to_sec);
+
+  // After slot end: live=yellow future, non-live=red unrecorded tail.
+  if (slot.is_live) {
+    if (now > slot.to_sec) push('green', slot.to_sec, now);
+    push('yellow', Math.max(slot.to_sec, now), hourEnd);
+  } else {
+    push('red', slot.to_sec, hourEnd);
+  }
+
+  const html = bands.map(b => {
+    const left  = ((b.sW - hourStart) / HOUR_SECS) * 100;
+    const width = ((b.eW - b.sW)       / HOUR_SECS) * 100;
+    return `<div class="band ${b.kind}" data-from="${b.sW}" data-to="${b.eW}" `
+         + `title="${fmtAMPM(b.sW)} – ${fmtAMPM(b.eW)}" `
+         + `style="left:${left}%;width:${width}%"></div>`;
+  }).join('');
+
+  meta.el.innerHTML =
+    html
+    + `<div class="playhead" id="hour-timeline-playhead"></div>`
+    + renderTimelineTicks(hourStart);
+
+  updatePlayhead();
+}
+
+function renderTimelineTicks(hourStart) {
+  let html = '';
+  for (let i = 0; i <= 12; i++) {
+    const pct = (i / 12) * 100;
+    const sec = hourStart + i * 300;
+    const major = (i % 3 === 0);
+    const label = major ? fmtTickLabel(sec) : '';
+    html += `<span class="tick ${major ? 'major' : ''}" style="left:${pct}%">${label}</span>`;
+  }
+  return html;
+}
+
+function fmtTickLabel(sec) {
+  const h24 = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const h12 = h24 % 12 || 12;
+  const ampm = h24 < 12 ? 'AM' : 'PM';
+  return `${h12}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
+function fmtAMPM(sec) {
+  return secondsToAmPm(Math.max(0, Math.min(86400, Math.round(sec))));
+}
+
+function installTimelineHandlers(player) {
+  const meta = player.timelineMeta;
+  if (!meta || !meta.el) return;
+
+  meta.el.onclick = (e) => onTimelineClick(e, player);
+
+  // Remove prior bindings before re-attaching.
+  if (player._timelineTimeUpdateHandler) player.off('timeupdate', player._timelineTimeUpdateHandler);
+  if (player._timelineEndedHandler)      player.off('ended',      player._timelineEndedHandler);
+  if (player._timelineDurChangeHandler)  player.off('durationchange', player._timelineDurChangeHandler);
+
+  player._timelineTimeUpdateHandler = () => updatePlayhead();
+  player._timelineEndedHandler      = () => onSourceEnded(player);
+  player._timelineDurChangeHandler  = () => onTimelineDurationChange(player);
+
+  player.on('timeupdate',     player._timelineTimeUpdateHandler);
+  player.on('ended',          player._timelineEndedHandler);
+  player.on('durationchange', player._timelineDurChangeHandler);
+}
+
+// Locate the source covering a given wall-clock time. Returns the index in
+// meta.sources or -1 if no source covers that time (gap / future / pre-slot).
+function findSourceIdxForWall(wall, sources) {
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i];
+    const end = (s.wallEnd === null || s.wallEnd === undefined) ? Infinity : s.wallEnd;
+    if (s.wallStart <= wall && wall < end) return i;
+  }
+  return -1;
+}
+
+function onTimelineClick(e, player) {
+  const meta = player.timelineMeta;
+  if (!meta || !meta.el) return;
+
+  const band = e.target.closest('.band');
+  if (!band) return;
+  if (band.classList.contains('red') || band.classList.contains('yellow')) return;
+
+  const rect = meta.el.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const wall = meta.hourStart + Math.max(0, Math.min(1, x / rect.width)) * HOUR_SECS;
+
+  const idx = findSourceIdxForWall(wall, meta.sources);
+  if (idx < 0) return;
+
+  if (idx === meta.currentSourceIdx) {
+    seekWithinCurrentSource(wall, player);
+  } else {
+    switchToSource(idx, wall, player);
+  }
+}
+
+function seekWithinCurrentSource(wall, player) {
+  const meta = player.timelineMeta;
+  const src = meta.sources[meta.currentSourceIdx];
+  if (!src) return;
+
+  const target = wallToPlayerTime(wall, meta);
+  if (target === null || isNaN(target)) return;
+
+  const dur = player.duration();
+  if (!src.isLive && !isNaN(dur) && dur > 0 && target > dur - 0.1) {
+    // Source is still extending (rare for archive .mp4 but harmless)
+    // — defer until duration grows.
+    meta.pendingSeekWall = wall;
+    return;
+  }
+  meta.pendingSeekWall = null;
+
+  const wasPaused = player.paused();
+
+  if (src.isLive) {
+    // Live HLS: VHS races our seek with its playlist-update cycle. Pause
+    // first, seek via the underlying HTML5 element directly (bypasses the
+    // VideoJS wrapper's live-tracking logic), then verify-and-retry on a
+    // short timer so a transient drift back to live edge gets reverted.
+    try { player.pause(); } catch (e) {}
+    const tech = player.tech && player.tech({ IWillNotUseThisInPlugins: true });
+    const el = tech && tech.el_;
+    const setT = (t) => {
+      if (el) el.currentTime = t;
+      else player.currentTime(t);
+    };
+    setT(target);
+    setTimeout(() => {
+      if (Math.abs(player.currentTime() - target) > 1.0) setT(target);
+      if (!wasPaused) {
+        try { player.play(); } catch (e) {}
+      }
+    }, 80);
+    return;
+  }
+
+  player.currentTime(target);
+  if (wasPaused) player.play();
+}
+
+function switchToSource(idx, seekToWall, player) {
+  const meta = player.timelineMeta;
+  if (!meta) return;
+  const src = meta.sources[idx];
+  if (!src) return;
+
+  meta.currentSourceIdx = idx;
+  meta.pendingSeekWall = seekToWall;
+
+  // Pause first so VideoJS doesn't auto-resume the new src at time 0
+  // before our seek lands.
+  try { player.pause(); } catch (e) {}
+
+  // Re-evaluate the player-time target each time we try — it depends on
+  // the new source's seekable range for live HLS, which only becomes
+  // available after the source loads.
+  const applySeek = () => {
+    const tgt = wallToPlayerTime(seekToWall, meta);
+    if (tgt === null || isNaN(tgt) || tgt <= 0.05) return;
+    if (Math.abs(player.currentTime() - tgt) > 0.5) {
+      player.currentTime(tgt);
+    }
+  };
+
+  const onReady = () => {
+    player.off('canplay', onReady);
+    applySeek();
+    // Verify the seek stuck — VideoJS sometimes resets it during the
+    // post-load settle.
+    setTimeout(applySeek, 60);
+    meta.pendingSeekWall = null;
+    player.play();
+    updatePlayhead();
+  };
+  player.on('canplay', onReady);
+
+  // Earlier hint — apply the seek as soon as the metadata is in. This
+  // catches browsers that finalize the seek before `canplay`.
+  player.one('loadedmetadata', applySeek);
+
+  // For HTML5 MP4, append a media-fragment (#t=<sec>) so the browser opens
+  // the file already positioned at the target — eliminates the brief flash
+  // of "play from 0" between src change and our JS seek. Native MP4 honors
+  // this; VHS/HLS doesn't, so omit it for HLS sources.
+  let srcUrl = src.url;
+  if (src.type === 'video/mp4') {
+    const preTarget = Math.max(0, seekToWall - src.wallStart);
+    if (preTarget > 0.05) srcUrl = `${src.url}#t=${preTarget.toFixed(3)}`;
+  }
+
+  player.src({ src: srcUrl, type: src.type });
+}
+
+function onSourceEnded(player) {
+  const meta = player.timelineMeta;
+  if (!meta) return;
+  const next = meta.currentSourceIdx + 1;
+  if (next >= meta.sources.length) return;
+  // Auto-advance to the next recorded interval. The wall-clock gap between
+  // the previous source's wallEnd and the next's wallStart is the recorded
+  // gap — by jumping straight to the next source's wallStart we effectively
+  // "skip" that red region in playback.
+  const nextSrc = meta.sources[next];
+  switchToSource(next, nextSrc.wallStart, player);
+}
+
+function onTimelineDurationChange(player) {
+  const meta = player.timelineMeta;
+  if (!meta || meta.pendingSeekWall === null) return;
+  const target = wallToPlayerTime(meta.pendingSeekWall, meta);
+  if (target === null || isNaN(target)) return;
+  const dur = player.duration();
+  if (!isNaN(dur) && dur >= target - 0.1) {
+    meta.pendingSeekWall = null;
+    player.currentTime(target);
+    if (player.paused()) player.play();
+  }
+}
+
+function wallToPlayerTime(wall, meta) {
+  const src = meta.sources[meta.currentSourceIdx];
+  if (!src) return null;
+  if (src.isLive) {
+    const seek = window.player.seekable();
+    if (!seek || !seek.length) return null;
+    const target = seek.end(0) - (nowSecOfDay() - wall);
+    return Math.max(seek.start(0), Math.min(target, seek.end(0)));
+  }
+  return Math.max(0, wall - src.wallStart);
+}
+
+function playerTimeToWall(playerT, meta) {
+  const src = meta.sources[meta.currentSourceIdx];
+  if (!src) return null;
+  if (src.isLive) {
+    const seek = window.player.seekable();
+    if (!seek || !seek.length) return null;
+    return nowSecOfDay() - (seek.end(0) - playerT);
+  }
+  return src.wallStart + playerT;
+}
+
+function updatePlayhead() {
+  const meta = window.player && window.player.timelineMeta;
+  if (!meta || !meta.el) return;
+  const head = meta.el.querySelector('#hour-timeline-playhead');
+  if (!head) return;
+  const wall = playerTimeToWall(window.player.currentTime(), meta);
+  if (wall === null || isNaN(wall)) return;
+  const pct = ((wall - meta.hourStart) / HOUR_SECS) * 100;
+  head.style.left = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+// Called after silent slot poll: find the matching slot and re-render bands
+// so yellow shrinks / green grows as the recording extends.
+function refreshActiveTimelineFromSlots(slots) {
+  const meta = window.player && window.player.timelineMeta;
+  if (!meta || !meta.slot) return;
+  const match = (slots || []).find(s =>
+    s.from_sec === meta.slot.from_sec &&
+    s.source   === meta.slot.source   &&
+    s.date     === meta.slot.date
+  );
+  if (!match) return;
+  meta.slot = match;
+  renderTimelineBands();
+}
+/*------------------------ end Hour Timeline section -----------------------*/
 
  function playSlotCliked(element) {
   const slot = JSON.parse(element.getAttribute('data-slot'));
@@ -562,18 +1059,13 @@ function buildRecordingSlotsGallery(slots, container) {
   // Highlight clicked slot
   element.classList.add('active');
 
-  // Call your function
- // playSlot(slot.date, slot.from_sec, slot.to_sec, slot.source);
-
-
   const source = slot.source;
   const date = slot.date;
-  const values = [slot.from_sec, slot.to_sec];
-  const fromSec = Math.round(values[0]);
-  const toSec = Math.round(values[1]);
+  const fromSec = Math.round(slot.from_sec);
+  const toSec = Math.round(slot.to_sec);
 
   const overlay = window.player.getChild('OverlayMessage');
-  
+
   if (!source || !date) {
     overlay.setMessage('No Valid chennel and date to load recordings');
     return;
@@ -581,10 +1073,10 @@ function buildRecordingSlotsGallery(slots, container) {
 
   overlay.setMessage('🔍 Loading recordings...');
 
-  loadAndPlaySlot(source,date,fromSec,toSec);
+  loadAndPlaySlot(source, date, fromSec, toSec, slot);
 }
 
-async function loadAndPlaySlot(source,date,fromSec,toSec){
+async function loadAndPlaySlot(source, date, fromSec, toSec, slotForTimeline){
 
     const overlay = window.player.getChild('OverlayMessage');
 
@@ -598,7 +1090,7 @@ try {
     }
 
     overlay.setMessage(`✅ Found ${recordings.length} recording(s)`);
- 
+
     // Determine playlist URL based on transcode requirement
     let playlistUrl = recordings[0].playlist_url;
 
@@ -618,15 +1110,22 @@ try {
       src: playlistUrl,
       type: mimeType,
     });
-    
+
     window.player.play();
-    overlay.hideMessage();   
+    overlay.hideMessage();
     window.player.trimMeta = {
       source,
       date,
       fromSec,
       toSec
     };
+
+    // Mount custom hour timeline if this is a slot click (not slider play).
+    if (slotForTimeline) {
+      mountHourTimeline(slotForTimeline, recordings[0], window.player);
+    } else {
+      unmountHourTimeline();
+    }
 
      // Update trim button states after video is loaded
     updateTrimButtonStates();
@@ -1096,6 +1595,9 @@ function selectChannel(liElement, sourceObj) {
     updateTrimListUI();
 // Disable trim buttons when no video is loaded
     updateTrimButtonStates();
+
+    // Tear down the per-slot hour timeline.
+    unmountHourTimeline();
     // Show overlay message
     const overlay = window.player.getChild('OverlayMessage');
     if (overlay) {

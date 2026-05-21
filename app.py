@@ -38,6 +38,14 @@ recording_schedules = {}
 
 recording_lock = threading.Lock()
 
+# Per-session live-HLS tail processes (tail+ffmpeg pairs). Killed when the
+# same session requests a new live slot, so we don't accumulate stragglers.
+_live_hls_processes = {}
+_live_hls_lock = threading.Lock()
+
+# A file is considered "live" if its mtime was updated this recently.
+LIVE_FILE_MTIME_THRESHOLD_SEC = 30
+
 
 # Recorded segment filename convention: HHMMSS.mp4 (clock time of segment start).
 # Seconds-granularity avoids same-minute file collisions on rapid restarts;
@@ -348,6 +356,12 @@ def start_recording(schedule_data,multiDay):
         tomorrow_folder = os.path.join(source_folder, tomorrow.strftime("%Y%m%d"))
         os.makedirs(tomorrow_folder, exist_ok=True)
         logging.info(f"Pre-created tomorrow's folder: {tomorrow_folder}")
+
+    # Live HLS output folder — second ffmpeg output below produces a rolling
+    # ~6-minute MPEG-TS HLS playlist here so /api/recordings can serve true
+    # live playback without per-viewer tail/pipe ffmpeg.
+    live_folder = os.path.join(source_folder, "live")
+    os.makedirs(live_folder, exist_ok=True)
     
 
     if is_youtube_url(source_url):
@@ -376,18 +390,13 @@ def start_recording(schedule_data,multiDay):
         "-probesize", "1000000",
         "-i", ingest_url,
 
-        
-        
-        # Copy streams (no re-encode)
+        # Output 1: hourly fragmented-MP4 archive (playable while writing,
+        # self-contained). Filenames use HHMMSS so rapid restarts don't
+        # overwrite each other.
+        "-map", "0",
         "-c:v", "copy",
         "-c:a", "copy",
-
-        # Fix display aspect ratio (metadata only, no transcode)
-        *aspect_bsf,   # ← correct BSF injected based on codec
-
-
-        # Hourly fragmented-MP4 segments (playable while writing, self-contained).
-        # Filenames use HH:MM:SS so rapid restarts don't overwrite each other.
+        *aspect_bsf,
         "-f", "segment",
         "-segment_time", "3600",
         "-segment_atclocktime", "1",
@@ -399,6 +408,23 @@ def start_recording(schedule_data,multiDay):
         "-strftime_mkdir", "1",
         "-flush_packets", "1",
         "%Y%m%d/%H%M%S.mp4",
+
+        # Output 2: live HLS (MPEG-TS, ~1-hour rolling window). Browsers
+        # play this directly via /api/recordings; no per-viewer ffmpeg needed.
+        # Audio is reencoded to AAC because the mpegts muxer needs ADTS
+        # headers (cheap; only the audio is touched).
+        # 1800 segments × 2s ≈ 1 hour DVR-scrubback. Steady-state disk per
+        # source: ~450 MB at 1 Mbps, ~1.8 GB at 4 Mbps (hard cap via
+        # delete_segments).
+        "-map", "0",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "128k",
+        "-f", "hls",
+        "-hls_time", "2",
+        "-hls_list_size", "1800",
+        "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
+        "-hls_segment_filename", "live/seg_%05d.ts",
+        "live/live.m3u8",
     ]
 
     #GPU recording command
@@ -1215,15 +1241,26 @@ def serve_recording(filename):
     project_root = Path.cwd()
     recording_root = Path(get_setting("recording_folder", "/mnt/recordings"))
 
+    def _serve(parent, name):
+        response = send_from_directory(parent, name)
+        # Playlists update continuously for live/event streams — Flask's default
+        # 12h max-age would freeze the player on the initial snapshot. Force
+        # revalidation on every request.
+        if filename.endswith(".m3u8"):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
     # 1️⃣ If playlist / temp file → project directory
     project_path = project_root / filename
     if project_path.exists():
-        return send_from_directory(project_path.parent, project_path.name)
+        return _serve(project_path.parent, project_path.name)
 
     # 2️⃣ Else → real recordings folder
     recording_path = recording_root / filename
     if recording_path.exists():
-        return send_from_directory(recording_path.parent, recording_path.name)
+        return _serve(recording_path.parent, recording_path.name)
 
     # 3️⃣ Not found
     logger.warning(f"Recording not found: {filename}")
@@ -1291,13 +1328,14 @@ def transcode_and_stream(ts_file_path):
     
 @app.route("/api/recording_slots", methods=["GET"])
 def api_recording_slots():
-    """Generate 1-hour max continuous recording slots for given source/date."""
+    """One slot per clock-hour. Restart-within-hour files collapse into the
+    same slot; the gaps between them are reported as 'missing' time so the UI
+    can show interruptions."""
     logging.info("=== /api/recording_slots called ===")
 
     recording_folder = get_setting("recording_folder", "/mnt/RECORD")
     source_filter = request.args.get("source")
     date_filter = request.args.get("date")
-    user_session_id = request.args.get("session_id")
 
     if not source_filter or not date_filter:
         return jsonify({"error": "Missing source or date"}), 400
@@ -1309,102 +1347,121 @@ def api_recording_slots():
 
     all_segment_files = [f for f in os.listdir(date_folder) if f.endswith(SEGMENT_EXT)]
     if not all_segment_files:
-        logging.info("No segment files found")
         return jsonify([])
 
-    parsed_files = []
     HOUR_SECS = 3600
+    now = datetime.now()
+    is_today = (now.strftime("%Y%m%d") == folder_date)
+    now_sec_in_day = now.hour * 3600 + now.minute * 60 + now.second
 
+    # Build (start_sec, eff_end) per file. eff_end is mtime-based and capped at
+    # the next clock-hour boundary — hourly rotation guarantees a cut there.
+    file_intervals = []
     for f in all_segment_files:
         m = SEGMENT_RE.match(f)
         if not m:
             continue
-        time_str = m.group(1)
         try:
-            t = datetime.strptime(time_str, SEGMENT_TIME_FMT)
-            seconds = t.hour * 3600 + t.minute * 60 + t.second
-            # Use file mtime as actual end-time proxy (reflects when recording stopped)
-            try:
-                mtime = os.path.getmtime(os.path.join(date_folder, f))
-                mtime_dt = datetime.fromtimestamp(mtime)
-                if mtime_dt.strftime("%Y%m%d") == folder_date:
-                    mtime_sec = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
-                    mtime_dur = max(0, min(mtime_sec - seconds, HOUR_SECS))
-                else:
-                    mtime_dur = HOUR_SECS
-            except OSError:
-                mtime_dur = HOUR_SECS
-            parsed_files.append((f, 0, HOUR_SECS, seconds, mtime_dur))
+            t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
         except ValueError:
             continue
+        start_sec = t.hour * 3600 + t.minute * 60 + t.second
+        next_hour = ((start_sec // 3600) + 1) * 3600
 
-    if not parsed_files:
-        logging.info("No valid parsed files")
+        try:
+            mtime_dt = datetime.fromtimestamp(os.path.getmtime(os.path.join(date_folder, f)))
+            if mtime_dt.strftime("%Y%m%d") == folder_date:
+                mtime_sec = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
+            else:
+                mtime_sec = next_hour  # file rolled into next day
+        except OSError:
+            mtime_sec = next_hour
+
+        eff_end = max(start_sec, min(mtime_sec, next_hour))
+        file_intervals.append((start_sec, eff_end))
+
+    if not file_intervals:
         return jsonify([])
 
-    # Sort by start time (seconds)
-    parsed_files.sort(key=lambda x: x[3])
+    file_intervals.sort()
 
-    # Compute effective end for each file.
-    # Priority: 1) next file's start time, 2) mtime-based actual end, 3) configured duration
-    # Always cap at the next hour boundary — hourly rotation guarantees a cut there.
-    GAP_THRESHOLD = 60        # 1 min gap breaks continuity
-    now = datetime.now()
-    is_today = (now.strftime("%Y%m%d") == folder_date)
-    now_sec_in_day = now.hour * 3600 + now.minute * 60 + now.second
-    file_data = []
-    last_idx = len(parsed_files) - 1
-    for i, (fname, session_id, duration, start_sec, mtime_dur) in enumerate(parsed_files):
-        # mtime-based end is more accurate than start + chunk_duration
-        mtime_end = start_sec + mtime_dur if mtime_dur > 30 else start_sec + duration
-        # Cap at next hour boundary (e.g. file starting at 23:00 caps at 86400 = midnight)
-        next_hour = ((start_sec // 3600) + 1) * 3600
-        mtime_end = min(mtime_end, next_hour)
-        # The latest file on today's date is still being written; mtime lags behind
-        # real time. Extend its end to "now" so the live chunk is always visible.
-        if i == last_idx and is_today:
-            mtime_end = max(mtime_end, min(now_sec_in_day, next_hour))
-        if i + 1 < len(parsed_files):
-            next_start = parsed_files[i + 1][3]
-            # Only use next file's start if it's within the same clock-hour.
-            # If the next file starts AFTER the hour boundary (e.g. 4:00:08 when
-            # next_hour=4:00:00), cap at next_hour so the slot doesn't pull in
-            # the next hour's full recording.
-            if next_start < mtime_end + GAP_THRESHOLD and next_start <= next_hour:
-                eff_end = next_start
-            else:
-                eff_end = mtime_end
-        else:
-            eff_end = mtime_end
-        file_data.append((fname, session_id, duration, start_sec, eff_end))
+    # Identify the live file (latest file on today, mtime within threshold).
+    # Only the truly-live file's end is extended to "now" — a file whose
+    # recording stopped earlier today should end at its real mtime.
+    live_file_start = None
+    if is_today:
+        latest_start = file_intervals[-1][0]
+        for f in all_segment_files:
+            m = SEGMENT_RE.match(f)
+            if not m:
+                continue
+            try:
+                t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
+            except ValueError:
+                continue
+            s = t.hour * 3600 + t.minute * 60 + t.second
+            if s == latest_start:
+                if _is_file_live(os.path.join(date_folder, f)):
+                    live_file_start = s
+                break
 
-    # --- Merge tiny boundary clips into the preceding slot ---
-    # FFmpeg cuts HLS segments at the nearest keyframe BEFORE the target duration,
-    # leaving a short orphan file (e.g. 1:59:56 → 2:00:00, only 4 seconds) right
-    # before each hour rotation. Fold these into the previous slot.
-    MIN_CLIP_SEC = 60
-    merged = []
-    for entry in file_data:
-        _, _, _, start_sec, eff_end = entry
-        if eff_end - start_sec < MIN_CLIP_SEC and merged:
-            # Extend the previous slot's end to absorb this tiny clip
-            pf, ps, pd, pstart, pend = merged[-1]
-            merged[-1] = (pf, ps, pd, pstart, max(pend, eff_end))
-        else:
-            merged.append(entry)
-    file_data = merged
+        if live_file_start is not None:
+            last_start, last_end = file_intervals[-1]
+            live_end = min(now_sec_in_day, ((last_start // HOUR_SECS) + 1) * HOUR_SECS)
+            if live_end > last_end:
+                file_intervals[-1] = (last_start, live_end)
 
-    # --- One slot per file ---
+    # Group by clock-hour
+    hour_groups = defaultdict(list)
+    for start_sec, eff_end in file_intervals:
+        hour_groups[start_sec // HOUR_SECS].append((start_sec, eff_end))
+
+    # Anything ≥5s is reported as a real interruption. Smaller gaps tend to be
+    # keyframe-alignment noise (ffmpeg cutting at the last keyframe before the
+    # hour boundary).
+    MIN_GAP_SEC = 5
     result = []
-    for fname, session_id, duration, start_sec, eff_end in file_data:
+
+    for hour in sorted(hour_groups.keys()):
+        intervals = sorted(hour_groups[hour])
+
+        # Merge overlapping/touching intervals within the hour
+        merged = [intervals[0]]
+        for s, e in intervals[1:]:
+            ps, pe = merged[-1]
+            if s <= pe:
+                merged[-1] = (ps, max(pe, e))
+            else:
+                merged.append((s, e))
+
+        slot_from = merged[0][0]
+        slot_to = merged[-1][1]
+
+        gaps = []
+        for i in range(len(merged) - 1):
+            gap_start = merged[i][1]
+            gap_end = merged[i + 1][0]
+            if gap_end - gap_start >= MIN_GAP_SEC:
+                gaps.append({"from_sec": gap_start, "to_sec": gap_end})
+
+        recorded_sec = sum(e - s for s, e in merged)
+        missing_sec = max(0, (slot_to - slot_from) - recorded_sec)
+
+        is_live = (live_file_start is not None and
+                   live_file_start // HOUR_SECS == hour)
+
         result.append({
-            "from_sec": start_sec,
-            "to_sec":   eff_end,
-            "source":   source_filter,
-            "date":     date_filter,
+            "from_sec": slot_from,
+            "to_sec": slot_to,
+            "source": source_filter,
+            "date": date_filter,
+            "gaps": gaps,
+            "recorded_sec": recorded_sec,
+            "missing_sec": missing_sec,
+            "is_live": is_live,
         })
 
-    logging.info(f"Generated {len(result)} slots for {source_filter} {date_filter}")
+    logging.info(f"Generated {len(result)} hourly slot(s) for {source_filter} {date_filter}")
     return jsonify(result)
 
 @app.route("/api/recording_dates", methods=["GET"])
@@ -1430,15 +1487,129 @@ def api_recording_dates():
     return jsonify(dates)
 
 
+def _kill_session_live_processes(session_id):
+    if not session_id:
+        return
+    with _live_hls_lock:
+        procs = _live_hls_processes.pop(session_id, [])
+    for p in procs:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+
+def _register_live_process(session_id, proc):
+    with _live_hls_lock:
+        _live_hls_processes.setdefault(session_id, []).append(proc)
+
+
+def _is_file_live(filepath, threshold_sec=LIVE_FILE_MTIME_THRESHOLD_SEC):
+    try:
+        return (time.time() - os.path.getmtime(filepath)) < threshold_sec
+    except OSError:
+        return False
+
+
+def start_live_hls(source_file, user_folder, user_session_id):
+    """Tail a currently-recording fmp4 file into an event-mode HLS playlist so
+    the player keeps pulling new segments as the recording grows (YouTube-live
+    behavior). Returns the .m3u8 path as soon as the first segment is on disk.
+
+    Output uses fmp4 HLS segments with -c copy so there's no AAC reencode and
+    no MP4→MPEG-TS audio repackaging — the input is fmp4 too, so this is a
+    near-zero-cost remux."""
+    _kill_session_live_processes(user_session_id)
+
+    seed = f"{int(time.time()*1000):x}"
+    output_m3u8 = user_folder / f"{user_session_id}_{seed}_live.m3u8"
+    seg_pattern = str(user_folder / f"{user_session_id}_{seed}_%05d.m4s")
+    init_filename = f"{user_session_id}_{seed}_init.mp4"
+    ffmpeg_log = user_folder / f"{user_session_id}_{seed}_ffmpeg.log"
+
+    tail_proc = subprocess.Popen(
+        ["tail", "-c", "+1", "-f", str(source_file)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    ffmpeg_cmd = [
+        "ffmpeg", "-y",
+        "-loglevel", "warning",
+        "-fflags", "+nobuffer+discardcorrupt",
+        "-probesize", "1000000",
+        "-analyzeduration", "1000000",
+        "-f", "mp4",
+        "-i", "pipe:0",
+        "-c", "copy",
+        "-f", "hls",
+        "-hls_time", "2",
+        "-hls_list_size", "0",          # event-mode: keep all segments (DVR scrubback)
+        "-hls_flags", "omit_endlist+independent_segments+temp_file",
+        "-hls_playlist_type", "event",
+        "-hls_segment_type", "fmp4",
+        "-hls_fmp4_init_filename", init_filename,
+        "-hls_segment_filename", seg_pattern,
+        "-flush_packets", "1",
+        str(output_m3u8),
+    ]
+
+    ffmpeg_proc = subprocess.Popen(
+        ffmpeg_cmd,
+        stdin=tail_proc.stdout,
+        stdout=subprocess.DEVNULL,
+        stderr=open(str(ffmpeg_log), "w"),
+    )
+    # Transfer pipe ownership to ffmpeg so tail exits cleanly when ffmpeg dies.
+    tail_proc.stdout.close()
+
+    _register_live_process(user_session_id, tail_proc)
+    _register_live_process(user_session_id, ffmpeg_proc)
+
+    # Return as soon as the first segment is in the playlist — the player will
+    # keep polling (no-cache headers) and pick up later segments as ffmpeg
+    # appends them.
+    t0 = time.time()
+    STARTUP_TIMEOUT = 15.0
+    while time.time() - t0 < STARTUP_TIMEOUT:
+        if ffmpeg_proc.poll() is not None:
+            logger.error(
+                f"Live HLS ffmpeg exited early (code={ffmpeg_proc.returncode}); "
+                f"see {ffmpeg_log}"
+            )
+            break
+        if output_m3u8.exists():
+            try:
+                with open(output_m3u8) as pf:
+                    if '#EXTINF:' in pf.read():
+                        break
+            except OSError:
+                pass
+        time.sleep(0.02)
+
+    logger.info(f"Live HLS ready in {time.time()-t0:.2f}s for {source_file}")
+    return output_m3u8
+
+
 def resegment_for_playback(date_folder, filtered_files, user_folder, user_session_id):
     """
-    Concat multiple hourly segments and re-mux into 10-second HLS chunks for the
-    player. Audio is re-encoded (cheap) because fmp4 AAC lacks ADTS extradata
-    needed for the MPEG-TS muxer; video is stream-copied (no quality loss).
+    Concat multiple hourly segments into MPEG-TS HLS chunks for the player.
 
-    Runs ffmpeg in the background and returns as soon as the playlist has the
-    first few chunks ready — the player starts playback while ffmpeg keeps
-    appending. Returns (m3u8_path, from_time_str, to_time_str).
+    Pure remux (`-c copy`) — ffmpeg auto-applies the h264_mp4toannexb and AAC
+    ASC→ADTS bitstream filters going mp4 → mpegts, so no transcoding work
+    happens for either stream. Roughly disk-IO-bound, ~1-2s for a 1-hour
+    slot vs. ~10s with audio re-encoding.
+
+    Non-live slots are cached at <source>/_resegment_cache/<date>/<hour>/ so
+    a repeat click of the same broken hour returns instantly. The cache is
+    keyed on `(source, date, hour)` and invalidated by mtime: if any input
+    file is newer than the cached playlist, we rebuild.
+
+    Live extension is served by the recording-time live HLS at
+    <source>/live/live.m3u8 (see /api/recordings); this function is not in
+    that path.
+
+    Returns (m3u8_path, from_time_str, to_time_str, is_live).
     """
     def _extract_time(fname):
         try:
@@ -1452,55 +1623,106 @@ def resegment_for_playback(date_folder, filtered_files, user_folder, user_sessio
     from_time = _extract_time(sorted_files[0]).strftime('%H:%M:%S') if sorted_files else None
     to_time   = _extract_time(sorted_files[-1]).strftime('%H:%M:%S') if sorted_files else None
 
-    # Per-call seed so each slot click yields fresh URLs — otherwise the browser
-    # and hls.js cache slot N's chunks and replay them when slot N+1 is picked.
+    is_live = bool(full_paths) and _is_file_live(full_paths[-1])
+
+    # ---- Cache lookup (non-live only — live slots have a growing tail) ----
+    cache_playlist = None
+    cache_seg_pattern = None
+    if not is_live and sorted_files:
+        recording_folder = get_setting("recording_folder", "/mnt/RECORD")
+        # date_folder is "<recording_folder>/<source>/<YYYYMMDD>".
+        source = os.path.basename(os.path.dirname(date_folder))
+        folder_date = os.path.basename(date_folder)
+        # Bucket by clock-hour from the first file's HHMMSS prefix.
+        first_hms = sorted_files[0].replace(SEGMENT_EXT, '')
+        hour_str = first_hms[:2] if len(first_hms) >= 2 else "00"
+        cache_dir = Path(recording_folder) / source / "_resegment_cache" / folder_date / hour_str
+        cache_playlist = cache_dir / "playlist.m3u8"
+        cache_seg_pattern = str(cache_dir / "seg_%05d.ts")
+
+        if cache_playlist.exists():
+            try:
+                cache_mtime = cache_playlist.stat().st_mtime
+                stale = any(os.path.getmtime(p) > cache_mtime for p in full_paths)
+            except OSError:
+                stale = True
+            if not stale:
+                logger.info(f"resegment cache HIT: {cache_playlist}")
+                return cache_playlist, from_time, to_time, is_live
+            # Stale — blow away cache and rebuild.
+            try:
+                for p in cache_dir.glob("*"):
+                    p.unlink()
+            except OSError:
+                pass
+
+    # ---- Decide output paths: cache dir for non-live, per-session for live ----
     seed = f"{int(time.time()*1000):x}"
-    seg_pattern = str(user_folder / f"{user_session_id}_{seed}_%04d.ts")
-    output_m3u8 = user_folder / f"{user_session_id}_{seed}_playlist.m3u8"
+    if not is_live and cache_playlist is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        seg_pattern = cache_seg_pattern
+        output_m3u8 = cache_playlist
+    else:
+        seg_pattern = str(user_folder / f"{user_session_id}_{seed}_%05d.ts")
+        output_m3u8 = user_folder / f"{user_session_id}_{seed}_playlist.m3u8"
 
     concat_file = user_folder / f"{user_session_id}_{seed}_concat.txt"
     with open(concat_file, 'w') as cf:
         for p in full_paths:
             cf.write(f"file '{p}'\n")
 
-    cmd = [
+    phase1_log = user_folder / f"{user_session_id}_{seed}_phase1.log"
+    phase1_cmd = [
         'ffmpeg', '-y',
+        '-loglevel', 'warning',
+        '-probesize', '1000000',
+        '-analyzeduration', '500000',
         '-f', 'concat', '-safe', '0',
         '-i', str(concat_file),
-        '-c:v', 'copy',
-        '-c:a', 'aac', '-b:a', '128k',
+        # Pure remux: ffmpeg auto-applies h264_mp4toannexb (video) and
+        # AAC ASC→ADTS (audio) bitstream filters for mp4 → mpegts. No
+        # transcoding, no AAC encoder spin-up — ~5-10× faster than the
+        # previous `-c:a aac -b:a 128k` path.
+        '-c', 'copy',
         '-f', 'hls',
-        '-hls_time', '10',
+        '-hls_time', '2',
         '-hls_list_size', '0',
-        '-hls_flags', 'temp_file',
+        '-hls_flags', 'temp_file+independent_segments',
+        '-hls_playlist_type', 'event',
         '-hls_segment_filename', seg_pattern,
         str(output_m3u8),
     ]
 
     t0 = time.time()
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    phase1 = subprocess.Popen(
+        phase1_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=open(str(phase1_log), "w"),
+    )
 
-    # Wait only until the playlist exists and has a couple of segments — ffmpeg
-    # keeps appending in the background; the player picks up new chunks as the
-    # playlist updates.
-    READY_CHUNKS = 2
+    # Return as soon as the first segment is on disk.
     STARTUP_TIMEOUT = 30.0
     while time.time() - t0 < STARTUP_TIMEOUT:
+        if phase1.poll() is not None and phase1.returncode != 0:
+            logger.error(
+                f"resegment phase1 ffmpeg exited early (code={phase1.returncode}); "
+                f"see {phase1_log}"
+            )
+            break
         if output_m3u8.exists():
             try:
                 with open(output_m3u8) as pf:
-                    content = pf.read()
-                if content.count('#EXTINF:') >= READY_CHUNKS:
-                    break
+                    if '#EXTINF:' in pf.read():
+                        break
             except OSError:
                 pass
-        time.sleep(0.1)
+        time.sleep(0.02)
     logger.info(
         f"Re-segment ready in {time.time()-t0:.2f}s "
         f"({len(sorted_files)} input file(s); ffmpeg continues in background)"
     )
 
-    return output_m3u8, from_time, to_time
+    return output_m3u8, from_time, to_time, is_live
 
 
 @app.route("/api/recordings", methods=["GET"])
@@ -1576,53 +1798,77 @@ def api_recordings():
         logging.info("No files found in selected range")
         return jsonify([])
 
-    # Fast path: a slot maps 1:1 to a recorded file, so the common case is a
-    # single MP4. Stream it directly — browsers play our fragmented MP4 natively
-    # via Range requests, no ffmpeg work needed.
-    if len(filtered_files) == 1:
-        fname = filtered_files[0]
+    # Build per-file source descriptors. The frontend's custom timeline
+    # swaps between sources on click / on `ended` — no ffmpeg concatenation
+    # needed, since each archive .mp4 is independently playable.
+    last_file_path = os.path.join(date_folder, filtered_files[-1])
+    slot_is_live = _is_file_live(last_file_path)
+    recording_root = Path(recording_folder)
+    source_live_m3u8 = recording_root / source_filter / "live" / "live.m3u8"
+    has_live_hls = slot_is_live and source_live_m3u8.exists() and _is_file_live(str(source_live_m3u8))
+
+    sources = []
+    for fname in filtered_files:
         m = SEGMENT_RE.match(fname)
-        from_time = datetime.strptime(m.group(1), SEGMENT_TIME_FMT).strftime('%H:%M:%S') if m else None
+        if not m:
+            continue
         try:
-            to_time = datetime.fromtimestamp(
-                os.path.getmtime(os.path.join(date_folder, fname))
-            ).strftime('%H:%M:%S')
+            t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
+        except ValueError:
+            continue
+        ws = t.hour * 3600 + t.minute * 60 + t.second
+        full_path = os.path.join(date_folder, fname)
+        try:
+            mtime_dt = datetime.fromtimestamp(os.path.getmtime(full_path))
+            if mtime_dt.strftime("%Y%m%d") == folder_date:
+                we = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
+            else:
+                we = ((ws // 3600) + 1) * 3600  # spilled into next day
         except OSError:
-            to_time = None
-        rel_mp4 = Path(date_folder, fname).relative_to(Path(recording_folder)).as_posix()
-        return jsonify([{
-            "playlist_url": f"/recordings_rout/{rel_mp4}",
-            "from_time": from_time,
-            "to_time": to_time,
-            "transcode": False,
+            we = ((ws // 3600) + 1) * 3600
+        rel = Path(full_path).relative_to(recording_root).as_posix()
+        sources.append({
+            "wallStart": ws,
+            "wallEnd": we,
+            "url": f"/recordings_rout/{rel}",
             "type": "video/mp4",
-        }])
+            "isLive": False,
+        })
 
-    # Multi-file slot: concat + progressive HLS (ffmpeg keeps appending in the
-    # background; we return as soon as the first couple of chunks exist).
+    # If the slot is live and the recording's companion live HLS is active,
+    # the LAST .mp4 source is the currently-recording file — replace it with
+    # the live HLS, which keeps appending data and lets the player follow
+    # along without re-loading.
+    if has_live_hls and sources:
+        rel = source_live_m3u8.relative_to(recording_root).as_posix()
+        sources[-1] = {
+            "wallStart": sources[-1]["wallStart"],
+            "wallEnd": None,
+            "url": f"/recordings_rout/{rel}",
+            "type": "application/x-mpegURL",
+            "isLive": True,
+        }
+
+    if not sources:
+        return jsonify({"error": "No playable sources"}), 404
+
+    primary = sources[0]
+    m_first = SEGMENT_RE.match(filtered_files[0])
+    from_time = datetime.strptime(m_first.group(1), SEGMENT_TIME_FMT).strftime('%H:%M:%S') if m_first else None
     try:
-        output_m3u8, from_time, to_time = resegment_for_playback(
-            date_folder, filtered_files, user_folder, user_session_id
-        )
-    except Exception as e:
-        logging.error(f"Failed to re-segment for playback: {e}")
-        return jsonify({"error": "Failed to generate playlist"}), 500
+        to_time = datetime.fromtimestamp(os.path.getmtime(last_file_path)).strftime('%H:%M:%S')
+    except OSError:
+        to_time = None
 
-    logging.info(f"Generated playlist: {output_m3u8}")
-
-    project_root = Path.cwd()
-    rel_m3u8 = Path(output_m3u8).relative_to(project_root).as_posix()
-    playlist_url = f"/recordings_rout/{rel_m3u8}"
-
-    result = [{
-        "playlist_url": playlist_url,
+    return jsonify([{
+        "playlist_url": primary["url"],
         "from_time": from_time,
         "to_time": to_time,
         "transcode": False,
-        "type": "application/x-mpegURL",
-    }]
-
-    return jsonify(result)
+        "type": primary["type"],
+        "is_live": slot_is_live,
+        "sources": sources,
+    }])
 
 @app.route("/api/download_video", methods=["GET"])
 def api_download_video():
