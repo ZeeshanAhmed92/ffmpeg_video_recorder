@@ -22,6 +22,7 @@ import psutil
 import shutil
 from contextlib import contextmanager
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from ffmpeg_supervisor import ffmpeg_supervisor, start_gap_checker, _mark_started, _clear_restart_state
 
 scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
@@ -254,22 +255,36 @@ def resolve_youtube_url(watch_url):
         return None
 
     fmt = "best[protocol^=m3u8]/best"
-    ydl_opts = {
-        "format": fmt,
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        **get_ytdlp_cookie_opts(),
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    cookie_opts = get_ytdlp_cookie_opts()
+
+    def _extract(opts):
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(watch_url, download=False)
-        # DASH fallback — re-request with same HLS-only format
         if info.get("requested_formats"):
-            with yt_dlp.YoutubeDL(dict(ydl_opts, format="best[protocol^=m3u8]/best")) as ydl2:
+            with yt_dlp.YoutubeDL(dict(opts, format=fmt)) as ydl2:
                 info = ydl2.extract_info(watch_url, download=False)
         return info.get("url")
+
+    base_opts = {"format": fmt, "quiet": True, "no_warnings": True,
+                 "skip_download": True, "noplaylist": True}
+
+    # Primary attempt: use configured cookie settings
+    try:
+        return _extract({**base_opts, **cookie_opts})
+    except Exception as e:
+        if not cookie_opts:
+            logger.error(f"yt-dlp failed to resolve {watch_url}: {e}")
+            return None
+        logger.warning(
+            f"yt-dlp with browser cookies failed ({e}); "
+            "retrying without cookies using ios client"
+        )
+
+    # Fallback: logged-in cookies (e.g. Firefox) trigger YouTube PO Token / n-challenge
+    # requirements that yt-dlp cannot satisfy without a JS runtime. Retry without
+    # cookies — sufficient for public live streams.
+    try:
+        return _extract(base_opts)
     except Exception as e:
         logger.error(f"yt-dlp failed to resolve {watch_url}: {e}")
         return None
@@ -280,12 +295,12 @@ def detect_stream_codec(source_url):
     try:
         result = subprocess.check_output([
             'ffprobe', '-v', 'error',
-            '-timeout', '10000000',
+            '-timeout', '5000000',
             '-select_streams', 'v:0',
             '-show_entries', 'stream=codec_name',
             '-of', 'default=noprint_wrappers=1:nokey=1',
             source_url
-        ], timeout=15).decode().strip().lower()
+        ], timeout=5).decode().strip().lower()
         logger.info(f"Detected stream codec: {result} for {source_url}")
         return result
     except Exception as e:
@@ -301,29 +316,29 @@ def get_aspect_ratio_bsf(codec):
     else:
         return []  # hevc or unknown — skip       
 
-def start_recording(schedule_data,multiDay):
-    # 1 Same source_id already running → skip
+def start_recording(schedule_data, multiDay, cached_codec=None):
     source_id = schedule_data["source_id"]
     source_url = schedule_data["url"]
     record_folder_name  = schedule_data["record_folder_name"]
 
-    if source_id in active_recordings:
-        logger.warning(  f"Recording already running for source_id {source_id}" )
-        return
-    
-    # 2 Same source_url already running → terminate old
-    for sid, info in list(active_recordings.items()):
-        if info["source_url"] == source_url:
-            old_proc = info["process"]
-            logger.warning(   f"Duplicate source detected ({source_url}). " f"Terminating old recording (schedule {sid})" )
-            try:
-                old_proc.terminate()
-                old_proc.wait(timeout=5)
-            except Exception:
-                old_proc.kill()
+    with recording_lock:
+        # 1 Same source_id already running → skip
+        if source_id in active_recordings:
+            logger.warning(f"Recording already running for source_id {source_id}")
+            return
 
-            del active_recordings[sid]
-            break  # only one source should exist     
+        # 2 Same source_url already running → terminate old
+        for sid, info in list(active_recordings.items()):
+            if info["source_url"] == source_url:
+                old_proc = info["process"]
+                logger.warning(f"Duplicate source detected ({source_url}). Terminating old recording (schedule {sid})")
+                try:
+                    old_proc.terminate()
+                    old_proc.wait(timeout=5)
+                except Exception:
+                    old_proc.kill()
+                del active_recordings[sid]
+                break
     
     
     base_folder = get_setting("recording_folder", "/mnt/RECORD")  # Match command's base folder
@@ -376,7 +391,13 @@ def start_recording(schedule_data,multiDay):
         aspect_bsf = []  # YouTube HLS streams are already correctly tagged
     else:
         ingest_url = source_url
-        codec = detect_stream_codec(source_url)
+        if cached_codec and cached_codec not in ('NA', 'none', ''):
+            codec = cached_codec
+            logger.info(f"Using cached codec '{codec}' for {source_url}")
+        else:
+            codec = detect_stream_codec(source_url)
+            if codec:
+                execute_db("UPDATE input_sources SET codec=? WHERE id=?", [codec, source_id])
         aspect_bsf = get_aspect_ratio_bsf(codec)
 
     #cpu recording command
@@ -672,7 +693,7 @@ def re_schedule_recording(re_schedule_data):
 
 
 
-def schedule_recording(schedule_data):
+def schedule_recording(schedule_data, cached_codec=None):
     source_id = schedule_data["source_id"]
     schedule = schedule_data["schedule_slots"]
 
@@ -686,8 +707,7 @@ def schedule_recording(schedule_data):
     # 24x7 recording
     if is_full_week(merged):
         logger.info("[SCHEDULER] 24x7 recording started | source=%s", schedule_data["source_name"])
-        start_recording(schedule_data,multiDay=True)
-        #logger.info("24x7 recording — no stop scheduled")
+        start_recording(schedule_data, multiDay=True, cached_codec=cached_codec)
         return
 
     now_sec = now_week_seconds()
@@ -734,36 +754,39 @@ def schedule_recording(schedule_data):
         # immediate start if now is inside interval
         if start <= now_sec < end:
             logger.info("[SCHEDULER] IMMEDIATE START | source=%s (inside active slot)",schedule_data["source_name"])
-            start_recording(schedule_data, multiDay=multi_day)
+            start_recording(schedule_data, multiDay=multi_day, cached_codec=cached_codec)
 
 
 def resume_running_recordings():
     """Load all pending/running schedules and add them to APScheduler. on app startup"""
     execute_db("""
-        UPDATE schedules 
+        UPDATE schedules
         SET status = 'error', status_msg = 'App restarted — will auto-recover'
         WHERE status = 'restarting'
     """)
-    
+
     schedules = query_db("""
         SELECT s.id, s.source_id, s.schedule_slots,
-               i.url, i.record_folder_name,i.name AS source_name 
+               i.url, i.record_folder_name, i.name AS source_name, i.codec
         FROM schedules s
         JOIN input_sources i ON i.id = s.source_id
     """)
 
     logger.info(f"[STARTUP] Resuming {len(schedules)} schedules...")
 
-    for i, schedule in enumerate(schedules):
-        try:
-            schedule_recording(schedule)
-            logger.info(f"[STARTUP] Scheduled {i+1}/{len(schedules)}: {schedule['source_name']}")
-        except Exception as e:
-            logger.error(f"[STARTUP] Failed to schedule {schedule['source_name']}: {e}")
-            update_recording_status_on_schedule_db(schedule["source_id"], "error", f"Startup error: {e}")
-        
-        # Stagger every channel by 500ms to avoid FFmpeg/DB/socket storm
-        time.sleep(0.5)
+    def _start_one(schedule):
+        schedule_recording(schedule, cached_codec=schedule["codec"])
+
+    total = len(schedules)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {executor.submit(_start_one, s): s["source_name"] for s in schedules}
+        for i, future in enumerate(as_completed(futures), 1):
+            name = futures[future]
+            try:
+                future.result()
+                logger.info(f"[STARTUP] Scheduled {i}/{total}: {name}")
+            except Exception as e:
+                logger.error(f"[STARTUP] Failed to schedule {name}: {e}")
 
     logger.info("[STARTUP] All schedules loaded.")
 

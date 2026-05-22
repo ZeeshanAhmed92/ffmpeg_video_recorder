@@ -62,7 +62,15 @@
       "Bash(timeout 15 ffmpeg -nostdin -y -timeout 10000000 -analyzeduration 10000000 -probesize 10000000 -i udp://@224.2.2.117:2117 -c:v copy -c:a copy -f hls -hls_time 7200 -hls_list_size 0 -hls_playlist_type event -hls_segment_type mpegts -hls_flags program_date_time -reset_timestamps 1 -strftime 1 -strftime_mkdir 1 -hls_segment_filename '%Y%m%d/%H%M.ts' test2.m3u8)",
       "Bash(lsof -p 142428 2>/dev/null | grep -v \"mem\\\\|txt\\\\|DEL\" && echo \"---\" && cat /proc/142428/io 2>/dev/null)",
       "Read(//proc/142428/**)",
-      "Bash(timeout 3 ffmpeg -nostdin -y -timeout 5000000 -i udp://@224.2.2.117:2117 -c:v copy -c:a copy -f null /dev/null)"
+      "Bash(timeout 3 ffmpeg -nostdin -y -timeout 5000000 -i udp://@224.2.2.117:2117 -c:v copy -c:a copy -f null /dev/null)",
+      "Bash(yt-dlp --version)",
+      "Bash(yt-dlp -U)",
+      "Bash(yt-dlp -F \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
+      "Bash(yt-dlp --extractor-args \"youtube:player_client=ios\" --skip-download --get-url \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
+      "Bash(yt-dlp --extractor-args \"youtube:player_client=tv_embedded\" --skip-download --get-url \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
+      "Bash(yt-dlp --cookies-from-browser chrome --skip-download --get-url \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
+      "Bash(python3 -c \"import yt_dlp; print\\(yt_dlp.version.__version__\\)\")",
+      "Bash(/home/securetv/.pyenv/versions/3.12.3/envs/recorder/bin/python3 -c \"import yt_dlp; print\\(yt_dlp.version.__version__\\)\")"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings"
