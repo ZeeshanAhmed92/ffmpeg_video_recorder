@@ -70,10 +70,33 @@
       "Bash(yt-dlp --extractor-args \"youtube:player_client=tv_embedded\" --skip-download --get-url \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
       "Bash(yt-dlp --cookies-from-browser chrome --skip-download --get-url \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
       "Bash(python3 -c \"import yt_dlp; print\\(yt_dlp.version.__version__\\)\")",
-      "Bash(/home/securetv/.pyenv/versions/3.12.3/envs/recorder/bin/python3 -c \"import yt_dlp; print\\(yt_dlp.version.__version__\\)\")"
+      "Bash(/home/securetv/.pyenv/versions/3.12.3/envs/recorder/bin/python3 -c \"import yt_dlp; print\\(yt_dlp.version.__version__\\)\")",
+      "Bash(python -c \"import tzlocal\")",
+      "Bash(/home/securetv/.pyenv/versions/recorder/bin/python -c \"import tzlocal\")",
+      "Bash(find /home/securetv/.pyenv/versions/recorder/lib -name \"*.py\" -path \"*/tzlocal/*\" 2>/dev/null)",
+      "Read(//home/securetv/.pyenv/versions/3.12.3/envs/recorder/lib/**)",
+      "Bash(/home/securetv/.pyenv/versions/recorder/bin/pip install *)",
+      "Bash(/home/securetv/.pyenv/versions/recorder/bin/python -c \"from tzlocal import get_localzone; print\\(get_localzone\\(\\)\\)\")",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\" \"https://www.youtube.com/watch?v=Nq2wYlWFucg\" --max-time 10)",
+      "Bash(yt-dlp --no-download --print title \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
+      "Bash(python3 -m yt_dlp --no-download --print title \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
+      "Bash(curl -sI \"https://www.youtube.com/watch?v=Nq2wYlWFucg\" --max-time 10)",
+      "Bash(curl -s \"https://www.youtube.com/watch?v=Nq2wYlWFucg\" --max-time 10)",
+      "Bash(pip uninstall *)",
+      "Bash(pip install *)",
+      "Bash(python3 -m yt_dlp --no-check-certificate --no-download --print title \"https://www.youtube.com/watch?v=Nq2wYlWFucg\")",
+      "Bash(python3 -c \"import certifi; print\\(certifi.where\\(\\)\\)\")",
+      "Bash(sqlite3 app_database.db \"SELECT s.source_id, i.name, s.status, s.schedule_slots FROM schedules s JOIN input_sources i ON i.id = s.source_id LIMIT 20;\")",
+      "Bash(cat)",
+      "Bash(node /tmp/timeline_test.js)",
+      "Bash(timeout 8 ffprobe -v error -timeout 5000000 -select_streams v:0 -show_entries stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 'udp://@224.2.2.110:2110')",
+      "Bash(echo \"EXIT:$?\")",
+      "Bash(timeout 15 ffmpeg -nostdin -y -timeout 15000000 -fflags +discardcorrupt+genpts -analyzeduration 10000000 -probesize 5000000 -i udp://@224.2.2.110:2110 -t 5 -c copy /tmp/test_mobile2.ts)",
+      "Bash(rm /tmp/test_mobile2.ts)"
     ],
     "additionalDirectories": [
-      "/tmp/ffdash_recordings"
+      "/tmp/ffdash_recordings",
+      "/tmp"
     ]
   }
 }

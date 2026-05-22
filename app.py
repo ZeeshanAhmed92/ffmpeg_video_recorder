@@ -48,12 +48,12 @@ _live_hls_lock = threading.Lock()
 LIVE_FILE_MTIME_THRESHOLD_SEC = 30
 
 
-# Recorded segment filename convention: HHMMSS.mp4 (clock time of segment start).
-# Seconds-granularity avoids same-minute file collisions on rapid restarts;
-# .mp4 is fragmented-MP4 (see start_recording's FFmpeg command).
+# Recorded segment filename convention: HHMM.mp4 (clock-hour of segment start).
+# Segments always align to clock hours (-segment_atclocktime 1), so seconds are
+# always 00; HHMM is sufficient and produces clean names: 0000.mp4, 0100.mp4 …
 SEGMENT_EXT = ".mp4"
-SEGMENT_RE = re.compile(r"^(\d{6})\.mp4$")
-SEGMENT_TIME_FMT = "%H%M%S"
+SEGMENT_RE = re.compile(r"^(\d{4})\.mp4$")
+SEGMENT_TIME_FMT = "%H%M"
 
 
 # Thread-local storage for database connections
@@ -295,12 +295,12 @@ def detect_stream_codec(source_url):
     try:
         result = subprocess.check_output([
             'ffprobe', '-v', 'error',
-            '-timeout', '5000000',
+            '-timeout', '15000000',
             '-select_streams', 'v:0',
             '-show_entries', 'stream=codec_name',
             '-of', 'default=noprint_wrappers=1:nokey=1',
             source_url
-        ], timeout=5).decode().strip().lower()
+        ], timeout=15, stderr=subprocess.DEVNULL).decode().strip().lower()
         logger.info(f"Detected stream codec: {result} for {source_url}")
         return result
     except Exception as e:
@@ -405,10 +405,10 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
         "ffmpeg",
         "-nostdin",
         "-y",
-        "-timeout", "10000000", #10 sec timeout
-        "-fflags", "+discardcorrupt",
-        "-analyzeduration", "2000000",
-        "-probesize", "1000000",
+        "-timeout", "15000000",
+        "-fflags", "+discardcorrupt+genpts",
+        "-analyzeduration", "10000000",
+        "-probesize", "5000000",
         "-i", ingest_url,
 
         # Output 1: hourly fragmented-MP4 archive (playable while writing,
@@ -428,7 +428,7 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
         "-strftime", "1",
         "-strftime_mkdir", "1",
         "-flush_packets", "1",
-        "%Y%m%d/%H%M%S.mp4",
+        "%Y%m%d/%H%M.mp4",
 
         # Output 2: live HLS (MPEG-TS, ~1-hour rolling window). Browsers
         # play this directly via /api/recordings; no per-viewer ffmpeg needed.
@@ -493,7 +493,7 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
         "-strftime", "1",
         "-strftime_mkdir", "1",
         "-flush_packets", "1",
-        "%Y%m%d/%H%M%S.mp4",
+        "%Y%m%d/%H%M.mp4",
     ]
 
     logging.info(f"🎬 Starting HLS recording for {source_url} "
@@ -647,7 +647,7 @@ def re_schedule_recording(re_schedule_data):
 
         # START job
         scheduler.add_job(
-            start_recording,
+            _cron_start_recording,
             CronTrigger(day_of_week=start_day, hour=sh, minute=sm, second=ss),
             args=[re_schedule_data, multi_day],
             id=f"start_{source_id}_{idx}",
@@ -682,6 +682,9 @@ def re_schedule_recording(re_schedule_data):
 
         if source_id not in active_recordings:
             logger.info("[RE-SCHEDULE] Immediate start | source=%s", source_name)
+            _clear_restart_state(source_id)
+            with recording_lock:
+                recording_schedules[source_id] = (re_schedule_data, multi_day)
             start_recording(re_schedule_data, multiDay=multi_day)
         else:
             logger.info("[RE-SCHEDULE] Recording continues | source=%s", source_name)
@@ -691,6 +694,12 @@ def re_schedule_recording(re_schedule_data):
             logger.info("[RE-SCHEDULE] Outside slots → stopping | source=%s", source_name)
             stop_recording(re_schedule_data)
 
+
+
+def _cron_start_recording(schedule_data, multi_day):
+    """APScheduler wrapper: clears stale restart state before starting a new slot."""
+    _clear_restart_state(schedule_data.get("source_id"))
+    start_recording(schedule_data, multi_day)
 
 
 def schedule_recording(schedule_data, cached_codec=None):
@@ -707,6 +716,7 @@ def schedule_recording(schedule_data, cached_codec=None):
     # 24x7 recording
     if is_full_week(merged):
         logger.info("[SCHEDULER] 24x7 recording started | source=%s", schedule_data["source_name"])
+        _clear_restart_state(source_id)
         start_recording(schedule_data, multiDay=True, cached_codec=cached_codec)
         return
 
@@ -735,9 +745,9 @@ def schedule_recording(schedule_data, cached_codec=None):
         multi_day = start_day != end_day
         logger.info("[SCHEDULER] START | source=%s | day=%s | time=%02d:%02d:%02d | multi_day=%s",schedule_data["source_name"],DAY_NAME[start_day],sh, sm, ss,multi_day)
         scheduler.add_job(
-            start_recording,
+            _cron_start_recording,
             CronTrigger(day_of_week=start_day, hour=sh, minute=sm, second=ss),
-            args=[schedule_data,multi_day],
+            args=[schedule_data, multi_day],
             id=f"start_{source_id}_{idx}",
             replace_existing=True
         )
@@ -754,6 +764,9 @@ def schedule_recording(schedule_data, cached_codec=None):
         # immediate start if now is inside interval
         if start <= now_sec < end:
             logger.info("[SCHEDULER] IMMEDIATE START | source=%s (inside active slot)",schedule_data["source_name"])
+            _clear_restart_state(source_id)
+            with recording_lock:
+                recording_schedules[source_id] = (schedule_data, multi_day)
             start_recording(schedule_data, multiDay=multi_day, cached_codec=cached_codec)
 
 
@@ -1439,10 +1452,8 @@ def api_recording_slots():
     for start_sec, eff_end in file_intervals:
         hour_groups[start_sec // HOUR_SECS].append((start_sec, eff_end))
 
-    # Anything ≥5s is reported as a real interruption. Smaller gaps tend to be
-    # keyframe-alignment noise (ffmpeg cutting at the last keyframe before the
-    # hour boundary).
-    MIN_GAP_SEC = 5
+    # Anything ≥1s is reported as a real interruption.
+    MIN_GAP_SEC = 1
     result = []
 
     for hour in sorted(hour_groups.keys()):

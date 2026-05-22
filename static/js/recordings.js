@@ -786,9 +786,10 @@ function renderTimelineBands() {
   const html = bands.map(b => {
     const left  = ((b.sW - hourStart) / HOUR_SECS) * 100;
     const width = ((b.eW - b.sW)       / HOUR_SECS) * 100;
+    const minW  = b.kind === 'red' ? 'min-width:3px;' : '';
     return `<div class="band ${b.kind}" data-from="${b.sW}" data-to="${b.eW}" `
          + `title="${fmtAMPM(b.sW)} – ${fmtAMPM(b.eW)}" `
-         + `style="left:${left}%;width:${width}%"></div>`;
+         + `style="left:${left}%;width:${width}%;${minW}"></div>`;
   }).join('');
 
   meta.el.innerHTML =
