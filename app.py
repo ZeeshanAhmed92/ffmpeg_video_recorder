@@ -653,7 +653,9 @@ def re_schedule_recording(re_schedule_data):
             CronTrigger(day_of_week=start_day, hour=sh, minute=sm, second=ss),
             args=[re_schedule_data, multi_day],
             id=f"start_{source_id}_{idx}",
-            replace_existing=True
+            replace_existing=True,
+            misfire_grace_time=600,
+            coalesce=True,
         )
 
         # STOP job
@@ -662,7 +664,9 @@ def re_schedule_recording(re_schedule_data):
             CronTrigger(day_of_week=end_day, hour=eh, minute=em, second=es),
             args=[re_schedule_data],
             id=f"stop_{source_id}_{idx}",
-            replace_existing=True
+            replace_existing=True,
+            misfire_grace_time=600,
+            coalesce=True,
         )
 
         logger.info(
@@ -695,6 +699,15 @@ def re_schedule_recording(re_schedule_data):
         if source_id in active_recordings:
             logger.info("[RE-SCHEDULE] Outside slots → stopping | source=%s", source_name)
             stop_recording(re_schedule_data)
+
+    # Pre-register in recording_schedules so the gap-checker monitors this source
+    # even if no slot is active at save time. Without this, a missed/misfired cron
+    # at the next slot start leaves the source silent until the same weekday next
+    # week. The gap-checker re-evaluates _should_be_recording_now() at check time,
+    # so the stored multi_day is a harmless placeholder.
+    with recording_lock:
+        if source_id not in recording_schedules:
+            recording_schedules[source_id] = (re_schedule_data, False)
 
 
 
@@ -751,7 +764,9 @@ def schedule_recording(schedule_data, cached_codec=None):
             CronTrigger(day_of_week=start_day, hour=sh, minute=sm, second=ss),
             args=[schedule_data, multi_day],
             id=f"start_{source_id}_{idx}",
-            replace_existing=True
+            replace_existing=True,
+            misfire_grace_time=600,
+            coalesce=True,
         )
 
         logger.info("[SCHEDULER] STOP  | source=%s | day=%s | time=%02d:%02d:%02d",schedule_data["source_name"], DAY_NAME[end_day],eh, em, es )
@@ -760,7 +775,9 @@ def schedule_recording(schedule_data, cached_codec=None):
             CronTrigger(day_of_week=end_day, hour=eh, minute=em, second=es),
             args=[schedule_data],
             id=f"stop_{source_id}_{idx}",
-            replace_existing=True
+            replace_existing=True,
+            misfire_grace_time=600,
+            coalesce=True,
         )
 
         # immediate start if now is inside interval

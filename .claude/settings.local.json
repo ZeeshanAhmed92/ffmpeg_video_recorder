@@ -92,7 +92,9 @@
       "Bash(timeout 8 ffprobe -v error -timeout 5000000 -select_streams v:0 -show_entries stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 'udp://@224.2.2.110:2110')",
       "Bash(echo \"EXIT:$?\")",
       "Bash(timeout 15 ffmpeg -nostdin -y -timeout 15000000 -fflags +discardcorrupt+genpts -analyzeduration 10000000 -probesize 5000000 -i udp://@224.2.2.110:2110 -t 5 -c copy /tmp/test_mobile2.ts)",
-      "Bash(rm /tmp/test_mobile2.ts)"
+      "Bash(rm /tmp/test_mobile2.ts)",
+      "Bash(python3 -c \"import apscheduler; print\\(apscheduler.__version__\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('app.py'\\).read\\(\\)\\); print\\('OK'\\)\")"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings",
