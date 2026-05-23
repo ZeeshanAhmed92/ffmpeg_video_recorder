@@ -685,13 +685,14 @@ function unmountHourTimeline() {
   const el = document.getElementById('hour-timeline');
   if (el && el.parentNode) el.parentNode.removeChild(el);
   if (window.player) {
-    ['_timelineTimeUpdateHandler',
-     '_timelineEndedHandler',
-     '_timelineDurChangeHandler'].forEach(k => {
+    const map = {
+      _timelineTimeUpdateHandler: 'timeupdate',
+      _timelineEndedHandler:      'ended',
+      _timelineDurChangeHandler:  'durationchange',
+      _timelineErrorHandler:      'error',
+    };
+    Object.entries(map).forEach(([k, evt]) => {
       if (window.player[k]) {
-        const evt = k === '_timelineTimeUpdateHandler' ? 'timeupdate'
-                  : k === '_timelineEndedHandler'      ? 'ended'
-                  : 'durationchange';
         window.player.off(evt, window.player[k]);
         window.player[k] = null;
       }
@@ -794,10 +795,20 @@ function renderTimelineBands() {
 
   meta.el.innerHTML =
     html
-    + `<div class="playhead" id="hour-timeline-playhead"></div>`
+    + `<div class="playhead" id="hour-timeline-playhead">`
+    +   `<span class="playhead-label" id="hour-timeline-playhead-label"></span>`
+    + `</div>`
     + renderTimelineTicks(hourStart);
 
   updatePlayhead();
+}
+
+function fmtHHMMSS(sec) {
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function renderTimelineTicks(hourStart) {
@@ -831,17 +842,50 @@ function installTimelineHandlers(player) {
   meta.el.onclick = (e) => onTimelineClick(e, player);
 
   // Remove prior bindings before re-attaching.
-  if (player._timelineTimeUpdateHandler) player.off('timeupdate', player._timelineTimeUpdateHandler);
-  if (player._timelineEndedHandler)      player.off('ended',      player._timelineEndedHandler);
+  if (player._timelineTimeUpdateHandler) player.off('timeupdate',     player._timelineTimeUpdateHandler);
+  if (player._timelineEndedHandler)      player.off('ended',          player._timelineEndedHandler);
   if (player._timelineDurChangeHandler)  player.off('durationchange', player._timelineDurChangeHandler);
+  if (player._timelineErrorHandler)      player.off('error',          player._timelineErrorHandler);
 
-  player._timelineTimeUpdateHandler = () => updatePlayhead();
+  player._timelineTimeUpdateHandler = () => {
+    updatePlayhead();
+    // Belt-and-suspenders auto-advance: if we're within 0.3 s of the current
+    // (non-live) source's wallEnd, switch to the next one. Some files have
+    // an unreliable `ended` event (fragmented MP4 with empty_moov, browser
+    // stalls before reaching the last frame), and that would otherwise leave
+    // playback frozen at the gap edge.
+    const m = player.timelineMeta;
+    if (!m) return;
+    const src = m.sources[m.currentSourceIdx];
+    if (!src || src.isLive) return;
+    const wallNow = playerTimeToWall(player.currentTime(), m);
+    if (wallNow === null) return;
+    if (src.wallEnd !== null && src.wallEnd !== undefined
+        && wallNow >= src.wallEnd - 0.3
+        && m.currentSourceIdx + 1 < m.sources.length) {
+      onSourceEnded(player);
+    }
+  };
   player._timelineEndedHandler      = () => onSourceEnded(player);
   player._timelineDurChangeHandler  = () => onTimelineDurationChange(player);
+  // Auto-skip on playback error too. Without this, a bad fragment in one
+  // archive file leaves the player frozen and the rest of the slot can't
+  // be played. Advancing past the broken file is the safer default — the
+  // user can always click the bar to revisit.
+  player._timelineErrorHandler = () => {
+    const m = player.timelineMeta;
+    if (!m) return;
+    const next = m.currentSourceIdx + 1;
+    if (next < m.sources.length) {
+      const nextSrc = m.sources[next];
+      switchToSource(next, nextSrc.wallStart, player);
+    }
+  };
 
   player.on('timeupdate',     player._timelineTimeUpdateHandler);
   player.on('ended',          player._timelineEndedHandler);
   player.on('durationchange', player._timelineDurChangeHandler);
+  player.on('error',          player._timelineErrorHandler);
 }
 
 // Locate the source covering a given wall-clock time. Returns the index in
@@ -1032,7 +1076,17 @@ function updatePlayhead() {
   const wall = playerTimeToWall(window.player.currentTime(), meta);
   if (wall === null || isNaN(wall)) return;
   const pct = ((wall - meta.hourStart) / HOUR_SECS) * 100;
-  head.style.left = `${Math.max(0, Math.min(100, pct))}%`;
+  const clamped = Math.max(0, Math.min(100, pct));
+  head.style.left = `${clamped}%`;
+  const label = head.querySelector('#hour-timeline-playhead-label');
+  if (label) {
+    label.textContent = fmtHHMMSS(wall);
+    // Keep the label inside the bar at the edges so it doesn't clip out of view.
+    label.style.transform =
+      clamped < 6  ? 'translateX(0)'
+    : clamped > 94 ? 'translateX(-100%)'
+    :                'translateX(-50%)';
+  }
 }
 
 // Called after silent slot poll: find the matching slot and re-render bands

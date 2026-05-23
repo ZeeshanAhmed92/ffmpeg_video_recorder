@@ -10,6 +10,8 @@ Changes from previous version:
 
 from __future__ import annotations
 
+import glob
+import os
 import time
 import threading
 import logging
@@ -24,11 +26,50 @@ recording_schedules = {}
 
 
 # ── Backoff config ───────────────────────────────────────────────────────────
-BACKOFF_BASE        = 10      # first retry after 10 s
-BACKOFF_MULTIPLIER  = 2       # doubles each failure
-BACKOFF_CAP         = 600     # never wait more than 10 min
+# Backoff exists to avoid hammering a dead source, NOT to cushion clock-hour
+# boundary cuts. Reconnect flags (HTTP/RTSP) and the mtime-stall watchdog (UDP)
+# now absorb the common transient cases, so first-retry latency dominates the
+# residual gap-size budget — keep it tight.
+BACKOFF_BASE        = 2       # first retry after 2 s
+BACKOFF_MULTIPLIER  = 2       # doubles each failure (2, 4, 8, 16, 32, 64, 120)
+BACKOFF_CAP         = 120     # never wait more than 2 min
 MAX_RESTARTS        = 8       # give up after this many consecutive failures
 HEALTHY_RUN_SEC     = 300     # 5 min of uptime resets the failure counter
+
+# Mtime-stall watchdog: a UDP source going dark no longer kills ffmpeg via
+# -timeout (we dropped that flag), so the supervisor watches the live HLS
+# folder's segment mtimes as a liveness signal. HLS writes a new .ts every
+# ~2 s, so 25 s of no new file = stream is gone, restart it.
+STALL_KILL_SEC      = 25
+
+
+def _is_output_stalled(output_dir: str, info: dict) -> bool:
+    """True if the live HLS output folder hasn't seen a new segment in
+    STALL_KILL_SEC seconds. Used to detect silent stream death (UDP/RTSP)
+    where ffmpeg keeps running but isn't producing output.
+
+    Only segments newer than this ffmpeg run's `started_at` count — stale
+    .ts files from a previous run would otherwise make us kill the new
+    ffmpeg in its first poll-cycle of startup."""
+    live_dir = os.path.join(output_dir, "live")
+    now = time.time()
+    started_at = info.get("started_at", now)
+    try:
+        segs = glob.glob(os.path.join(live_dir, "seg_*.ts"))
+    except OSError:
+        return False
+    fresh_mtimes = []
+    for p in segs:
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            continue
+        if mt > started_at:
+            fresh_mtimes.append(mt)
+    if fresh_mtimes:
+        return (now - max(fresh_mtimes)) > STALL_KILL_SEC
+    # No segments from THIS run yet — give ffmpeg startup grace.
+    return (now - started_at) > STALL_KILL_SEC
 
 
 def _backoff_delay(attempt: int) -> float:
@@ -201,11 +242,24 @@ def _gap_checker(active_recordings, recording_schedules, recording_lock,
                 update_status_fn(source_id, "restarting", "Gap detected — auto-restart")
 
                 try:
-                    start_recording_fn(sched_data, multi_day)
-                    _mark_started(source_id)
+                    started = start_recording_fn(sched_data, multi_day)
                 except Exception as exc:
                     logger.error("[GAP-CHECK] Restart failed for %s: %s", source_id, exc)
                     update_status_fn(source_id, "error", f"Gap-restart failed: {exc}")
+                    _record_crash(source_id)
+                    continue
+                # start_recording returns True if the source is recording (or
+                # a concurrent start is in flight). False means a real failure
+                # — yt-dlp returned None, folder couldn't be created, Popen
+                # bailed silently. Apply backoff so we don't hammer every 5 s.
+                if started:
+                    _mark_started(source_id)
+                else:
+                    logger.warning(
+                        "[GAP-CHECK] %s start_recording reported failure — "
+                        "backoff applies",
+                        source_id,
+                    )
                     _record_crash(source_id)
 
             except Exception as exc:
@@ -238,17 +292,41 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
         g.start()
     """
     while True:
-        time.sleep(2)
+        time.sleep(0.5)
 
         for source_id, info in list(active_recordings.items()):
             proc       = info["process"]
             output_dir = info["output_dir"]
 
             if proc.poll() is None:
-                continue  # still alive
+                # Process alive — check the mtime-stall watchdog for silent
+                # deaths (UDP source goes dark; ffmpeg sits waiting forever
+                # because we removed -timeout for UDP).
+                if _is_output_stalled(output_dir, info):
+                    logger.warning(
+                        "[SUPERVISOR] %s output stalled > %ds — killing for restart",
+                        source_id, STALL_KILL_SEC,
+                    )
+                    try:
+                        proc.kill()
+                    except Exception as exc:
+                        logger.error("[SUPERVISOR] kill failed for %s: %s", source_id, exc)
+                continue  # will be picked up on next poll once proc exits
 
             # ── Process exited ───────────────────────────────────────────────
             exit_code = proc.returncode
+
+            # If a yt-dlp sidecar was paired with this ffmpeg (YouTube source),
+            # terminate it now so it doesn't survive its parent. The next
+            # restart will spawn a fresh pair.
+            yt_proc = info.get("ytdlp_process")
+            if yt_proc is not None and yt_proc.poll() is None:
+                try:
+                    yt_proc.terminate()
+                    yt_proc.wait(timeout=5)
+                except Exception:
+                    try: yt_proc.kill()
+                    except Exception: pass
 
             with recording_lock:
                 active_recordings.pop(source_id, None)
@@ -320,12 +398,23 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
 
                 logger.warning("[SUPERVISOR] %s restarting now (attempt #%d)", sid, attempt)
                 try:
-                    start_recording_fn(sdata, mday2)
-                    _mark_started(sid)
+                    started = start_recording_fn(sdata, mday2)
                 except Exception as exc:
                     logger.error("[SUPERVISOR] Restart failed for %s: %s", sid, exc)
                     update_status_fn(sid, "error", f"Restart failed: {exc}", pid=0)
-                    _record_crash(sid)   # count another failure → longer next backoff
+                    _record_crash(sid)
+                    return
+                # start_recording returns True iff the source is recording (or
+                # a concurrent start is in flight). False = honest failure.
+                if started:
+                    _mark_started(sid)
+                else:
+                    logger.warning(
+                        "[SUPERVISOR] %s start_recording reported failure — "
+                        "backoff applies",
+                        sid,
+                    )
+                    _record_crash(sid)
 
             threading.Thread(
                 target=_delayed_restart,

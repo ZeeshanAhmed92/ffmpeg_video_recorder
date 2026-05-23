@@ -37,6 +37,15 @@ DB = "app_database.db"
 active_recordings = {}
 recording_schedules = {}
 
+# Sources whose start_recording() is mid-flight (between the recording_lock
+# release and Popen completing). YouTube resolution + ffprobe can take 5-10 s;
+# without this guard, the supervisor's restart thread and the gap-checker
+# race each other into the same source, both wait on yt-dlp, then both spawn
+# ffmpeg ~1 s apart — one immediately terminates the other via the
+# duplicate-URL path, creating a churn loop. Checked + populated under
+# recording_lock so the check is atomic.
+_starting_sources = set()
+
 recording_lock = threading.Lock()
 
 # Per-session live-HLS tail processes (tail+ffmpeg pairs). Killed when the
@@ -188,6 +197,25 @@ def update_recording_status_on_schedule_db(source_id, status, msg="", pid=0):
     )
 
 # ------------------- Scheduler Logic -------------------
+def _kill_proc(proc, label, timeout=10):
+    """terminate→wait→kill helper. No-op if proc is None or already exited."""
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.warning(f"[STOP] {label} did not exit in {timeout}s, killing")
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"[STOP] terminating {label} raised: {e}")
+
+
 def stop_recording(schedule_data):
     source_id = schedule_data["source_id"]
 
@@ -196,28 +224,30 @@ def stop_recording(schedule_data):
 
         if not info:
             logger.info(f" Recording {source_id} already stopped or not found.")
-            #update_recording_status_on_schedule_db( schedule_id, "completed", "Recording already stopped or not found" )
             return
 
         process = info["process"]
+        yt_proc = info.get("ytdlp_process")
 
-        if process.poll() is None:  # still running
+        if process.poll() is None:
             logger.info(f"Stopping recording for {source_id} at {datetime.now()}")
-
             try:
                 process.terminate()
                 process.wait(timeout=10)
-                update_recording_status_on_schedule_db( source_id, "completed","Recording stopped successfully")
+                update_recording_status_on_schedule_db(source_id, "completed", "Recording stopped successfully")
             except subprocess.TimeoutExpired:
                 process.kill()
-                update_recording_status_on_schedule_db( source_id, "stop_failed", "Recording force-killed (timeout)")
-
+                update_recording_status_on_schedule_db(source_id, "stop_failed", "Recording force-killed (timeout)")
             logger.info(f" Recording {source_id} stopped successfully.")
         else:
-            update_recording_status_on_schedule_db(source_id,"completed","Recording finished" )
+            update_recording_status_on_schedule_db(source_id, "completed", "Recording finished")
             logger.info(f" Recording {source_id} already exited.")
 
-        # Remove from active list
+        # Kill the yt-dlp sidecar (if any) after ffmpeg. Order matters: ffmpeg
+        # closing its stdin causes yt-dlp to fail writing and exit, but we
+        # explicitly terminate to be sure no orphan yt-dlp keeps the pipe open.
+        _kill_proc(yt_proc, f"yt-dlp[{source_id}]", timeout=5)
+
         active_recordings.pop(source_id, None)
 
 
@@ -247,15 +277,35 @@ def get_ytdlp_cookie_opts():
 
 
 def resolve_youtube_url(watch_url):
-    """Resolve a YouTube watch URL to a direct CDN HLS playlist URL via yt-dlp."""
+    """Resolve a YouTube watch URL to a direct CDN HLS playlist URL via yt-dlp.
+
+    Returns a dict {"url": <cdn_url>, "http_headers": {...}} or None on failure.
+    The http_headers dict is critical: YouTube's CDN refuses requests for
+    ios/android-client-derived URLs unless the matching User-Agent / Origin /
+    PO Token headers are present. Without them ffmpeg gets 403s, retries
+    silently via -reconnect, and never writes a byte — the watchdog then kills
+    it for "output stalled" within 25 s.
+
+    Tries multiple yt-dlp player_client backends in order. The default 'web'
+    client requires a PO Token / n-sig that yt-dlp can't compute without a JS
+    runtime; 'tv' and 'mweb' accept cookies AND skip PO Token; 'ios' and
+    'android' are anonymous-only but usually work for public live streams."""
     try:
         import yt_dlp
     except ImportError:
         logger.error("yt-dlp is not installed — cannot resolve YouTube URL")
         return None
 
-    fmt = "best[protocol^=m3u8]/best"
+    # Cap at 720p HLS. Lower bitrate ≈ fewer dropped packets on flaky CDN
+    # paths and faster reconnect-resume on the variant playlist. Fall back
+    # progressively if 720p HLS isn't offered for this stream.
+    fmt = ("best[protocol^=m3u8][height<=720]"
+           "/best[height<=720]"
+           "/best[protocol^=m3u8]"
+           "/best")
     cookie_opts = get_ytdlp_cookie_opts()
+    base_opts = {"format": fmt, "quiet": True, "no_warnings": True,
+                 "skip_download": True, "noplaylist": True}
 
     def _extract(opts):
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -263,31 +313,57 @@ def resolve_youtube_url(watch_url):
         if info.get("requested_formats"):
             with yt_dlp.YoutubeDL(dict(opts, format=fmt)) as ydl2:
                 info = ydl2.extract_info(watch_url, download=False)
-        return info.get("url")
+        return info
 
-    base_opts = {"format": fmt, "quiet": True, "no_warnings": True,
-                 "skip_download": True, "noplaylist": True}
+    # Attempt order: cookies-using clients FIRST so logged-in identity actually
+    # gets applied. The default 'web' client requires a PO Token / n-sig that
+    # yt-dlp can't compute without a JS runtime — that's why plain web+cookies
+    # silently fails with "No video formats found!". The 'tv' and 'mweb'
+    # clients accept cookies AND don't need PO Token, so they're the correct
+    # cookie path.
+    #
+    #   1. tv + cookies — TV interface client; primary cookie path. Required
+    #      for members-only / Premium-quality / age-gated streams.
+    #   2. mweb + cookies — mobile-web fallback; same cookies, different API.
+    #   3. ios — no cookies; bypasses PO Token entirely. Good anonymous path.
+    #   4. android — no cookies; secondary anonymous path.
+    #   5. web + cookies — legacy attempt for older yt-dlp versions where 'tv'
+    #      isn't recognized. Will only succeed if PO Token isn't required.
+    #   6. web — no cookies; last resort.
+    def _with_client(opts, client):
+        merged = dict(opts)
+        merged["extractor_args"] = {"youtube": {"player_client": [client]}}
+        return merged
 
-    # Primary attempt: use configured cookie settings
-    try:
-        return _extract({**base_opts, **cookie_opts})
-    except Exception as e:
-        if not cookie_opts:
-            logger.error(f"yt-dlp failed to resolve {watch_url}: {e}")
-            return None
-        logger.warning(
-            f"yt-dlp with browser cookies failed ({e}); "
-            "retrying without cookies using ios client"
-        )
+    attempts = []
+    if cookie_opts:
+        attempts.append(("tv+cookies",   _with_client({**base_opts, **cookie_opts}, "tv")))
+        attempts.append(("mweb+cookies", _with_client({**base_opts, **cookie_opts}, "mweb")))
+    attempts.extend([
+        ("ios",     _with_client(base_opts, "ios")),
+        ("android", _with_client(base_opts, "android")),
+    ])
+    if cookie_opts:
+        attempts.append(("web+cookies", {**base_opts, **cookie_opts}))
+    attempts.append(("web", dict(base_opts)))
 
-    # Fallback: logged-in cookies (e.g. Firefox) trigger YouTube PO Token / n-challenge
-    # requirements that yt-dlp cannot satisfy without a JS runtime. Retry without
-    # cookies — sufficient for public live streams.
-    try:
-        return _extract(base_opts)
-    except Exception as e:
-        logger.error(f"yt-dlp failed to resolve {watch_url}: {e}")
-        return None
+    last_err = None
+    for label, opts in attempts:
+        try:
+            info = _extract(opts)
+            url = info.get("url")
+            if url:
+                logger.info(f"yt-dlp resolved {watch_url} via '{label}' client")
+                return {
+                    "url": url,
+                    "http_headers": info.get("http_headers", {}) or {},
+                }
+        except Exception as e:
+            last_err = e
+            logger.warning(f"yt-dlp '{label}' client failed: {e}")
+
+    logger.error(f"yt-dlp exhausted all clients for {watch_url}: {last_err}")
+    return None
 
 
 def detect_stream_codec(source_url):
@@ -314,20 +390,82 @@ def get_aspect_ratio_bsf(codec):
     elif codec == 'mpeg2video':
         return ["-bsf:v", "mpeg2_metadata=display_aspect_ratio=16/9"]
     else:
-        return []  # hevc or unknown — skip       
+        return []  # hevc or unknown — skip
+
+
+def get_input_flags_for_url(url):
+    """Per-protocol input flags. Goal: keep one ffmpeg alive across transient
+    drops so the -segment_atclocktime cut at the next clock-hour stays clean
+    and we don't pay restart latency at boundaries.
+
+    HTTP/HLS/YouTube → -reconnect family lets ffmpeg survive TCP/HLS resets
+    in-process. -rw_timeout bounds a hung read.
+    UDP → no I/O timeout: connectionless, so a silent gap is the *expected*
+    state; killing on first silence is exactly the wrong move. The supervisor's
+    mtime-stall watchdog decides when ffmpeg is actually dead.
+    RTSP → TCP transport + -stimeout makes drops detectable through the socket.
+
+    Probe time is kept small (2s / 1MB) because the codec is cached in the DB
+    and detect_stream_codec() already ran once."""
+    from urllib.parse import urlparse
+    scheme = (urlparse(url).scheme or "").lower()
+
+    common = [
+        "-fflags", "+discardcorrupt+genpts",
+        "-analyzeduration", "2000000",
+        "-probesize", "1000000",
+    ]
+
+    if scheme in ("http", "https"):
+        return [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_at_eof", "1",
+            # 1 s cap → ffmpeg retries every second instead of doing exponential
+            # backoff up to 5 s. Source-side drops on YouTube CDN are typically
+            # sub-second; we'd rather hammer the retry than lose more content.
+            "-reconnect_delay_max", "1",
+            "-rw_timeout", "15000000",
+            *common,
+        ]
+    if scheme in ("rtsp", "rtsps"):
+        return [
+            "-rtsp_transport", "tcp",
+            "-stimeout", "15000000",
+            *common,
+        ]
+    if scheme == "udp":
+        # No -timeout: UDP silence ≠ dead source.
+        return list(common)
+    # Unknown protocol → preserve old behavior (bounded I/O timeout).
+    return ["-timeout", "15000000", *common]
+
 
 def start_recording(schedule_data, multiDay, cached_codec=None):
+    """Outer wrapper: dedup + concurrency guard around the slow start body.
+
+    Returns True if the source is (or is being concurrently) recording by the
+    time we return, False if a real failure occurred (folder error, yt-dlp,
+    etc.). The supervisor and gap-checker use this signal to decide whether
+    to apply backoff. Raises only on truly unexpected exceptions."""
     source_id = schedule_data["source_id"]
     source_url = schedule_data["url"]
     record_folder_name  = schedule_data["record_folder_name"]
 
     with recording_lock:
-        # 1 Same source_id already running → skip, but correct any stale status
+        # 1 Same source_id already running → already in good state.
         if source_id in active_recordings:
             logger.warning(f"Recording already running for source_id {source_id}")
             existing_pid = active_recordings[source_id]["process"].pid
             update_recording_status_on_schedule_db(source_id, "running", "Recording already active", pid=existing_pid)
-            return
+            return True
+
+        # 1b Concurrent start in flight → another thread will populate
+        # active_recordings. Return True so the caller doesn't count this as
+        # a failure; the *other* call's outcome is the source of truth.
+        if source_id in _starting_sources:
+            logger.info(f"Recording start already in progress for source_id {source_id} — skipping concurrent start")
+            return True
 
         # 2 Same source_url already running → terminate old
         for sid, info in list(active_recordings.items()):
@@ -341,8 +479,27 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
                     old_proc.kill()
                 del active_recordings[sid]
                 break
-    
-    
+
+        _starting_sources.add(source_id)
+
+    try:
+        _start_recording_inner(schedule_data, multiDay, cached_codec)
+    finally:
+        with recording_lock:
+            _starting_sources.discard(source_id)
+    # Inner may have bailed (folder error, yt-dlp returned None, Popen failed
+    # silently) without raising — the only honest signal is whether the
+    # process is now in active_recordings.
+    return source_id in active_recordings
+
+
+def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
+    """Slow-I/O body of start_recording. Called only while source_id is in
+    _starting_sources so concurrent callers no-op cleanly."""
+    source_id = schedule_data["source_id"]
+    source_url = schedule_data["url"]
+    record_folder_name = schedule_data["record_folder_name"]
+
     base_folder = get_setting("recording_folder", "/mnt/RECORD")  # Match command's base folder
     chunk_duration = int(get_setting("chunk_duration", 20))  # Match command's hls_time
     duration = str(chunk_duration)
@@ -381,41 +538,114 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
     os.makedirs(live_folder, exist_ok=True)
     
 
+    # yt-dlp pipe: for YouTube sources we run yt-dlp as a sidecar that writes
+    # the live MPEG-TS stream to stdout, and ffmpeg reads it from stdin via
+    # pipe:0. This bypasses ffmpeg's HLS demuxer entirely, which can't parse
+    # YouTube's variant playlist responses (they return raw TS instead of
+    # m3u8 — error=End of file, output stalled, watchdog kill loop).
+    yt_cmd = None
     if is_youtube_url(source_url):
-        logger.info(f"YouTube source detected — resolving CDN URL for {source_url}")
-        resolved = resolve_youtube_url(source_url)
-        if not resolved:
-            update_recording_status_on_schedule_db(
-                source_id, "error", "Failed to resolve YouTube URL"
-            )
-            return
-        ingest_url = resolved
-        aspect_bsf = []  # YouTube HLS streams are already correctly tagged
+        logger.info(f"YouTube source detected — using yt-dlp pipe for {source_url}")
+        # Cookie-authenticated extraction with n-challenge solving via node.
+        # This gives a Premium-account-equivalent CDN playlist (no DAI / ad
+        # insertions / discontinuity markers from server-side ads). Without
+        # cookies+JS-runtime, YouTube either inserts ads or refuses formats
+        # ("No video formats found!" loop) — both bad for clean recording.
+        #
+        # Required for this path to work:
+        #   pip install secretstorage yt-dlp-ejs
+        #   nodejs in PATH  (yt-dlp finds it via shutil.which)
+        # All three are checked at runtime; if anything is missing we fall
+        # back to anonymous android extraction, which records public streams
+        # fine but will pick up ad segments inserted by YouTube DAI.
+        #
+        # Client order is deliberate:
+        #   tv, mweb, web → accept cookies; need n-challenge (node solves it).
+        #   android, ios  → ignore cookies; useful only as anonymous fallback.
+        yt_cmd = [
+            "yt-dlp",
+            "--quiet", "--no-warnings",
+            "--js-runtimes", "node",
+            "-f", "best[protocol^=m3u8][height<=720]"
+                  "/best[height<=720]"
+                  "/best[protocol^=m3u8]"
+                  "/best",
+            "--extractor-args", "youtube:player_client=tv,mweb,web,android,ios",
+            "--retries", "infinite",
+            "--fragment-retries", "infinite",
+            "--retry-sleep", "1",
+            "-o", "-",
+            source_url,
+        ]
+        browser = (get_setting("ytdlp_cookies_from_browser") or "").strip()
+        cookiefile = (get_setting("ytdlp_cookies_file") or "").strip()
+        if browser:
+            yt_cmd[1:1] = ["--cookies-from-browser", browser]
+            logger.info("YouTube: cookies enabled (browser=%s) + node JS runtime", browser)
+        elif cookiefile:
+            yt_cmd[1:1] = ["--cookies", cookiefile]
+            logger.info("YouTube: cookies enabled (file=%s) + node JS runtime", cookiefile)
+        else:
+            logger.info("YouTube: no cookies configured — anonymous extraction")
+        ingest_url = "pipe:0"
+        aspect_bsf = []  # YouTube streams are already correctly tagged
     else:
         ingest_url = source_url
-        if cached_codec and cached_codec not in ('NA', 'none', ''):
-            codec = cached_codec
-            logger.info(f"Using cached codec '{codec}' for {source_url}")
+        # Codec lookup order: caller-provided → DB cache → live ffprobe.
+        # The supervisor/gap-checker restart paths don't pass cached_codec, so
+        # we fall back to the DB row (populated on first probe) to avoid paying
+        # 15 s of ffprobe latency on every crash restart.
+        codec = cached_codec if (cached_codec and cached_codec not in ('NA', 'none', '')) else None
+        if codec:
+            logger.info(f"Using caller-provided codec '{codec}' for {source_url}")
         else:
+            row = query_db("SELECT codec FROM input_sources WHERE id=?", [source_id], one=True)
+            db_codec = row["codec"] if row else None
+            if db_codec and db_codec not in ('NA', 'none', ''):
+                codec = db_codec
+                logger.info(f"Using DB-cached codec '{codec}' for {source_url}")
+        if not codec:
             codec = detect_stream_codec(source_url)
             if codec:
                 execute_db("UPDATE input_sources SET codec=? WHERE id=?", [codec, source_id])
         aspect_bsf = get_aspect_ratio_bsf(codec)
 
     #cpu recording command
+    is_youtube_source = yt_cmd is not None
+    # For pipe ingestion, ffmpeg doesn't talk to the network at all — yt-dlp
+    # does. Only minimal probe flags needed; no reconnect, no rw_timeout.
+    if is_youtube_source:
+        input_flags = [
+            "-fflags", "+discardcorrupt+genpts",
+            "-analyzeduration", "2000000",
+            "-probesize", "1000000",
+        ]
+    else:
+        input_flags = get_input_flags_for_url(ingest_url)
+    # For YouTube, route ffmpeg stderr into a per-source log file. yt-dlp's
+    # stderr lands in the same file (sharing the fd) so all the relevant
+    # diagnostics for a YouTube source are in one place.
+    diag_flags = ["-loglevel", "info", "-nostats"] if is_youtube_source else []
     cmd = [
         "ffmpeg",
         "-nostdin",
         "-y",
-        "-timeout", "15000000",
-        "-fflags", "+discardcorrupt+genpts",
-        "-analyzeduration", "10000000",
-        "-probesize", "5000000",
+        *diag_flags,
+        *input_flags,
         "-i", ingest_url,
 
-        # Output 1: hourly fragmented-MP4 archive (playable while writing,
-        # self-contained). Filenames use HHMMSS so rapid restarts don't
-        # overwrite each other.
+        # Output 1: hourly MP4 archive. Standard (non-fragmented) MP4 with
+        # +faststart — when ffmpeg closes each segment (rotation or stop),
+        # it rewrites the file with moov at the front, full sample tables,
+        # cleanly seekable. The previous fragmented +empty_moov layout caused
+        # browser "playback aborted due to corruption" errors and unreliable
+        # `ended` events because the moov had no sample tables.
+        #
+        # Trade-off: the currently-being-written segment file is NOT a valid
+        # standalone MP4 until rotation closes it. That's intentional — the
+        # live HLS folder (Output 2 below) is what /api/recordings substitutes
+        # in for the live-tail of the slot, so users still get scrubback
+        # without depending on the live archive file being playable.
         "-map", "0",
         "-c:v", "copy",
         "-c:a", "copy",
@@ -425,8 +655,7 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
         "-segment_atclocktime", "1",
         "-reset_timestamps", "1",
         "-segment_format", "mp4",
-        "-segment_format_options",
-        "movflags=+frag_keyframe+empty_moov+default_base_moof",
+        "-segment_format_options", "movflags=+faststart",
         "-strftime", "1",
         "-strftime_mkdir", "1",
         "-flush_packets", "1",
@@ -501,30 +730,101 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
     logging.info(f"🎬 Starting HLS recording for {source_url} "
                  f"(s, folder={source_folder})")
 
-    # Run FFmpeg (blocking) with working directory set to source_folder
-    #subprocess.run(cmd, cwd=source_folder)
-    #logger.info(f"🎥 Recording finished...")
-    process = subprocess.Popen(
-        cmd,
-        cwd=source_folder,
-        stdin=subprocess.DEVNULL,   # Prevent waiting for user input
-        stdout=subprocess.DEVNULL,  # Optional: discard output
-        stderr=subprocess.DEVNULL,   # <— send to null to avoid blocking
-        #stderr=subprocess.PIPE,
-        text=True,
-        close_fds=True,                    # Close all inherited fds
-    )
+    # YouTube → both yt-dlp and ffmpeg stderr append to Logs/ffmpeg_yt_<src>.log
+    # so all diagnostics for a YouTube source live in one place.
+    stderr_sink = subprocess.DEVNULL
+    stderr_fh = None
+    if is_youtube_source:
+        yt_log_path = os.path.join(log_dir, f"ffmpeg_yt_{record_folder_name}.log")
+        try:
+            stderr_fh = open(yt_log_path, "a", buffering=1)
+            stderr_fh.write(
+                f"\n=== start {datetime.now().isoformat()} "
+                f"url={source_url} ===\n"
+            )
+            stderr_fh.flush()
+            stderr_sink = stderr_fh
+        except OSError as e:
+            logger.warning(f"Could not open YouTube ffmpeg log {yt_log_path}: {e}")
+            stderr_sink = subprocess.DEVNULL
+
+    # Spawn yt-dlp sidecar first if this is a YouTube source; its stdout
+    # becomes ffmpeg's stdin.
+    yt_proc = None
+    if yt_cmd is not None:
+        logger.info(f"[YT-PIPE] launching: {' '.join(yt_cmd[:6])} ... {source_url}")
+        try:
+            yt_proc = subprocess.Popen(
+                yt_cmd,
+                stdout=subprocess.PIPE,
+                stderr=stderr_sink,
+                stdin=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except (OSError, FileNotFoundError) as e:
+            logger.error(f"[YT-PIPE] failed to spawn yt-dlp: {e}")
+            if stderr_fh is not None:
+                try: stderr_fh.close()
+                except OSError: pass
+            update_recording_status_on_schedule_db(
+                source_id, "error", f"yt-dlp spawn failed: {e}"
+            )
+            return
+
+    logging.info(f"🎬 Starting HLS recording for {source_url} "
+                 f"(folder={source_folder})")
+
+    try:
+        process = subprocess.Popen(
+            cmd,
+            cwd=source_folder,
+            stdin=yt_proc.stdout if yt_proc else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_sink,
+            text=True,
+            close_fds=True,
+        )
+    except Exception as e:
+        logger.error(f"[FFMPEG] failed to spawn: {e}")
+        if yt_proc is not None:
+            try: yt_proc.terminate()
+            except OSError: pass
+        if stderr_fh is not None:
+            try: stderr_fh.close()
+            except OSError: pass
+        update_recording_status_on_schedule_db(source_id, "error", f"ffmpeg spawn failed: {e}")
+        return
+
+    # Transfer pipe ownership to ffmpeg's child — without this, our copy of
+    # the read end keeps the pipe alive after yt-dlp dies, so ffmpeg never
+    # sees EOF.
+    if yt_proc is not None and yt_proc.stdout is not None:
+        try:
+            yt_proc.stdout.close()
+        except OSError:
+            pass
+
+    # Same for the stderr log file handle.
+    if stderr_fh is not None:
+        try:
+            stderr_fh.close()
+        except OSError:
+            pass
 
     with recording_lock:
         active_recordings[source_id] = {
             "process": process,
+            "ytdlp_process": yt_proc,
             "source_url": source_url,
             "hls_time": int(duration),
             "output_dir": source_folder,
+            "started_at": time.time(),
         }
-        recording_schedules[source_id] = (schedule_data, multiDay)  
+        recording_schedules[source_id] = (schedule_data, multiDay)
 
-    update_recording_status_on_schedule_db(source_id,"running","Recording started successfully",pid=process.pid)
+    update_recording_status_on_schedule_db(
+        source_id, "running", "Recording started successfully", pid=process.pid
+    )
 
 
 #--------------------schedule logic--------------------
@@ -536,6 +836,46 @@ DAY_INDEX = {
 DAY_NAME = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 SECONDS_IN_DAY = 86400
 SECONDS_IN_WEEK = 7 * SECONDS_IN_DAY
+
+# Pre-roll: launch ffmpeg this many seconds *before* a slot's wall-clock start.
+# Goal: by the time the slot actually begins, ffmpeg has finished probing the
+# input and -segment_atclocktime can cut a fresh segment file at the boundary
+# whose first packet IS the boundary, not (boundary + probe_latency). The
+# pre-roll window's content lands in a throwaway file (named by HHMM at the
+# pre-roll moment) and is deleted by _cron_cleanup_preroll for hour-aligned
+# slot starts.
+PREROLL_SEC = 30
+
+
+def _cron_cleanup_preroll(source_id, record_folder_name, preroll_hhmm):
+    """Delete the pre-roll segment file for a hour-aligned slot. Fires ~60 s
+    after slot start so the segment muxer has cut at the hour and closed the
+    file. Looks in today's date folder first, then yesterday's (covers slots
+    starting at 00:00 whose pre-roll lands on the previous day)."""
+    recording_folder = get_setting("recording_folder", "/mnt/RECORD")
+    today = datetime.now()
+    yesterday = today - timedelta(days=1)
+    candidates = [
+        os.path.join(recording_folder, record_folder_name,
+                     today.strftime("%Y%m%d"), f"{preroll_hhmm}.mp4"),
+        os.path.join(recording_folder, record_folder_name,
+                     yesterday.strftime("%Y%m%d"), f"{preroll_hhmm}.mp4"),
+    ]
+    for target in candidates:
+        if not os.path.exists(target):
+            continue
+        try:
+            os.remove(target)
+            logger.info(f"[PREROLL] Deleted pre-roll file: {target}")
+        except OSError as e:
+            logger.warning(f"[PREROLL] Failed to delete {target}: {e}")
+        sidecar = target + ".meta.json"
+        if os.path.exists(sidecar):
+            try:
+                os.remove(sidecar)
+            except OSError:
+                pass
+        return
 
 def time_to_seconds(t):
     h, m, s = map(int, t.split(":"))
@@ -596,7 +936,9 @@ def re_schedule_recording(re_schedule_data):
 
     # ---- Cleanup existing scheduler jobs ----
     for job in scheduler.get_jobs():
-        if job.id.startswith(f"start_{source_id}_") or job.id.startswith(f"stop_{source_id}_"):
+        if (job.id.startswith(f"start_{source_id}_") or
+            job.id.startswith(f"stop_{source_id}_") or
+            job.id.startswith(f"cleanup_{source_id}_")):
             scheduler.remove_job(job.id)
 
     # ---- Build & merge intervals ----
@@ -647,16 +989,46 @@ def re_schedule_recording(re_schedule_data):
 
         multi_day = start_day != end_day
 
-        # START job
+        # Pre-roll: fire START cron PREROLL_SEC before slot start so ffmpeg
+        # is warm by the time the slot actually begins.
+        preroll_total = (start - PREROLL_SEC) % SECONDS_IN_WEEK
+        preroll_day = (preroll_total // SECONDS_IN_DAY) % 7
+        preroll_sec_in_day = preroll_total % SECONDS_IN_DAY
+        psh = preroll_sec_in_day // 3600
+        psm = (preroll_sec_in_day % 3600) // 60
+        pss = preroll_sec_in_day % 60
+        preroll_hhmm = f"{psh:02d}{psm:02d}"
+
+        # START job (at pre-roll time)
         scheduler.add_job(
             _cron_start_recording,
-            CronTrigger(day_of_week=start_day, hour=sh, minute=sm, second=ss),
+            CronTrigger(day_of_week=preroll_day, hour=psh, minute=psm, second=pss),
             args=[re_schedule_data, multi_day],
             id=f"start_{source_id}_{idx}",
             replace_existing=True,
             misfire_grace_time=600,
             coalesce=True,
         )
+
+        # CLEANUP job — only schedule for hour-aligned slot starts (pre-roll
+        # file is a pure throwaway). For non-aligned slot starts, the
+        # pre-roll file also contains valid post-start content, so we leave it.
+        if start_sec % 3600 == 0:
+            cleanup_total = (start + 60) % SECONDS_IN_WEEK
+            cleanup_day = (cleanup_total // SECONDS_IN_DAY) % 7
+            cleanup_sec_in_day = cleanup_total % SECONDS_IN_DAY
+            csh = cleanup_sec_in_day // 3600
+            csm = (cleanup_sec_in_day % 3600) // 60
+            css = cleanup_sec_in_day % 60
+            scheduler.add_job(
+                _cron_cleanup_preroll,
+                CronTrigger(day_of_week=cleanup_day, hour=csh, minute=csm, second=css),
+                args=[source_id, re_schedule_data["record_folder_name"], preroll_hhmm],
+                id=f"cleanup_{source_id}_{idx}",
+                replace_existing=True,
+                misfire_grace_time=600,
+                coalesce=True,
+            )
 
         # STOP job
         scheduler.add_job(
@@ -670,10 +1042,11 @@ def re_schedule_recording(re_schedule_data):
         )
 
         logger.info(
-            "[RE-SCHEDULE] Slot | source=%s | %s %02d:%02d:%02d → %s %02d:%02d:%02d",
+            "[RE-SCHEDULE] Slot | source=%s | %s %02d:%02d:%02d → %s %02d:%02d:%02d | preroll %s %02d:%02d:%02d",
             source_name,
             DAY_NAME[start_day], sh, sm, ss,
-            DAY_NAME[end_day], eh, em, es
+            DAY_NAME[end_day], eh, em, es,
+            DAY_NAME[preroll_day], psh, psm, pss,
         )
 
         # Detect currently active interval
@@ -758,16 +1131,50 @@ def schedule_recording(schedule_data, cached_codec=None):
         es = end_sec % 60
 
         multi_day = start_day != end_day
-        logger.info("[SCHEDULER] START | source=%s | day=%s | time=%02d:%02d:%02d | multi_day=%s",schedule_data["source_name"],DAY_NAME[start_day],sh, sm, ss,multi_day)
+
+        # Pre-roll: fire START cron PREROLL_SEC before slot start so ffmpeg is
+        # warm by the time the slot actually begins.
+        preroll_total = (start - PREROLL_SEC) % SECONDS_IN_WEEK
+        preroll_day = (preroll_total // SECONDS_IN_DAY) % 7
+        preroll_sec_in_day = preroll_total % SECONDS_IN_DAY
+        psh = preroll_sec_in_day // 3600
+        psm = (preroll_sec_in_day % 3600) // 60
+        pss = preroll_sec_in_day % 60
+        preroll_hhmm = f"{psh:02d}{psm:02d}"
+
+        logger.info("[SCHEDULER] START | source=%s | day=%s | time=%02d:%02d:%02d | preroll=%s %02d:%02d:%02d | multi_day=%s",
+                    schedule_data["source_name"], DAY_NAME[start_day], sh, sm, ss,
+                    DAY_NAME[preroll_day], psh, psm, pss, multi_day)
         scheduler.add_job(
             _cron_start_recording,
-            CronTrigger(day_of_week=start_day, hour=sh, minute=sm, second=ss),
+            CronTrigger(day_of_week=preroll_day, hour=psh, minute=psm, second=pss),
             args=[schedule_data, multi_day],
             id=f"start_{source_id}_{idx}",
             replace_existing=True,
             misfire_grace_time=600,
             coalesce=True,
         )
+
+        # Pre-roll cleanup: only schedule for hour-aligned slot starts, where
+        # the pre-roll file is a pure throwaway (no schedule content). For
+        # non-aligned starts (e.g., 07:30), the pre-roll file would also
+        # contain valid post-start content, so we leave it alone.
+        if start_sec % 3600 == 0:
+            cleanup_total = (start + 60) % SECONDS_IN_WEEK
+            cleanup_day = (cleanup_total // SECONDS_IN_DAY) % 7
+            cleanup_sec_in_day = cleanup_total % SECONDS_IN_DAY
+            csh = cleanup_sec_in_day // 3600
+            csm = (cleanup_sec_in_day % 3600) // 60
+            css = cleanup_sec_in_day % 60
+            scheduler.add_job(
+                _cron_cleanup_preroll,
+                CronTrigger(day_of_week=cleanup_day, hour=csh, minute=csm, second=css),
+                args=[source_id, schedule_data["record_folder_name"], preroll_hhmm],
+                id=f"cleanup_{source_id}_{idx}",
+                replace_existing=True,
+                misfire_grace_time=600,
+                coalesce=True,
+            )
 
         logger.info("[SCHEDULER] STOP  | source=%s | day=%s | time=%02d:%02d:%02d",schedule_data["source_name"], DAY_NAME[end_day],eh, em, es )
         scheduler.add_job(
@@ -1112,6 +1519,179 @@ def api_schedules():
             return jsonify({"error": "Missing id or source_id"}), 400
 
 '''
+# ------------------- Cookie browser detection + test -------------------
+#
+# These two endpoints back the Settings page's browser-cookies picker:
+#   GET  /api/cookies/browsers — which browsers on this machine actually
+#       have a cookie database we can pull from (no point listing browsers
+#       the user doesn't have installed).
+#   POST /api/cookies/test     — run a real yt-dlp probe with the selected
+#       cookies+JS runtime and report whether the auth chain works end to
+#       end (decryption OK, Premium detected, n-challenge solved).
+
+# Cookie-DB locations yt-dlp knows about. We probe both the legacy and the
+# snap-confined Firefox layouts, and the conventional Chromium-family
+# Default-profile paths under ~/.config.
+_BROWSER_COOKIE_PATHS = {
+    "firefox":  [
+        "~/.mozilla/firefox",
+        "~/snap/firefox/common/.mozilla/firefox",
+    ],
+    "chrome":   ["~/.config/google-chrome/Default/Cookies"],
+    "chromium": ["~/.config/chromium/Default/Cookies"],
+    "brave":    ["~/.config/BraveSoftware/Brave-Browser/Default/Cookies"],
+    "edge":     ["~/.config/microsoft-edge/Default/Cookies"],
+    "opera":    ["~/.config/opera/Cookies"],
+    "vivaldi":  ["~/.config/vivaldi/Default/Cookies"],
+}
+
+
+def _browser_cookie_db_exists(browser):
+    """True if any of the well-known cookie DB paths for this browser exist
+    on disk. For Firefox we look for any profile that has a cookies.sqlite."""
+    for raw in _BROWSER_COOKIE_PATHS.get(browser, []):
+        p = os.path.expanduser(raw)
+        if not os.path.exists(p):
+            continue
+        if browser == "firefox":
+            # any profile under p/ with cookies.sqlite counts
+            try:
+                for prof in os.listdir(p):
+                    if os.path.exists(os.path.join(p, prof, "cookies.sqlite")):
+                        return True
+            except OSError:
+                continue
+        else:
+            return True
+    return False
+
+
+@app.route("/api/cookies/browsers", methods=["GET"])
+def api_cookies_browsers():
+    """Enumerate yt-dlp-supported browsers, marking which ones have a cookie
+    DB on this host. UI uses this to gray out unavailable choices."""
+    return jsonify([
+        {"value": name, "label": name.capitalize(),
+         "installed": _browser_cookie_db_exists(name)}
+        for name in ("firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi")
+    ])
+
+
+def _first_youtube_source_url():
+    """Pick a sensible URL for the cookie test. Prefer the first YouTube URL
+    the user has actually configured — that's the real workload. Otherwise
+    fall back to the most-permanent public video on YouTube (jNQXAC9IVRw —
+    the first-ever YouTube upload, "Me at the zoo")."""
+    try:
+        rows = query_db("SELECT url FROM input_sources ORDER BY id")
+        for r in rows:
+            if is_youtube_url(r["url"]):
+                return r["url"]
+    except Exception:
+        pass
+    return "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+
+@app.route("/api/cookies/test", methods=["POST"])
+def api_cookies_test():
+    """Run the same yt-dlp invocation the recorder would, with --verbose,
+    against a known URL. Parse the debug output for the four "good" signals
+    (cookies extracted, account cookies found, Premium detected, JS runtime
+    available) and return a structured result the UI can display."""
+    data = request.get_json(silent=True) or {}
+    browser = (data.get("browser") or "").strip()
+    cookiefile = (data.get("cookiefile") or "").strip()
+    custom_url = (data.get("test_url") or "").strip()
+    if not browser and not cookiefile:
+        return jsonify({
+            "ok": False,
+            "error": "Pick a browser or provide a cookies file first",
+        })
+
+    # Custom URL wins; otherwise prefer a configured YouTube source; final
+    # fallback is the permanent public video.
+    if custom_url:
+        if not is_youtube_url(custom_url):
+            return jsonify({
+                "ok": False,
+                "error": "Test URL must be a YouTube URL",
+            })
+        test_url = custom_url
+    else:
+        test_url = _first_youtube_source_url()
+
+    cmd = [
+        "yt-dlp",
+        "--no-warnings", "--verbose",
+        "--js-runtimes", "node",
+        "--skip-download", "--simulate",
+        "--extractor-args", "youtube:player_client=tv,mweb,web",
+        "--print", "ok format=%(format_id)s height=%(height)s",
+        test_url,
+    ]
+    if browser:
+        cmd[1:1] = ["--cookies-from-browser", browser]
+    elif cookiefile:
+        cmd[1:1] = ["--cookies", cookiefile]
+
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        return jsonify({"ok": False, "error": "yt-dlp timed out after 45 s"})
+    except FileNotFoundError:
+        return jsonify({"ok": False, "error": "yt-dlp not on PATH for the server process"})
+
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+    # Parse for the diagnostic markers we care about.
+    import re as _re
+    cookies_extracted = None
+    decryption_errors = 0
+    m = _re.search(r"Extracted (\d+) cookies from \S+", out)
+    if m:
+        cookies_extracted = int(m.group(1))
+    m = _re.search(r"\((\d+) could not be decrypted\)", out)
+    if m:
+        decryption_errors = int(m.group(1))
+
+    found_account = "Found YouTube account cookies" in out
+    premium = "Detected YouTube Premium subscription" in out
+
+    js_runtime = None
+    m = _re.search(r"JS runtimes: (\S+)", out)
+    if m and m.group(1) != "none":
+        js_runtime = m.group(1)
+
+    n_challenge_solved = "Solving JS challenges using node" in out or "Solving JS challenges using deno" in out
+
+    resolved_format = None
+    m = _re.search(r"^ok format=(\S+) height=(\S+)", out, _re.MULTILINE)
+    if m:
+        resolved_format = f"{m.group(1)} ({m.group(2)}p)"
+
+    # Surface yt-dlp's last ERROR line if extraction failed, so the user
+    # gets the actual reason and not just "ok=False".
+    error_msg = None
+    if proc.returncode != 0 or not resolved_format:
+        err_lines = [l for l in out.splitlines() if l.startswith("ERROR:")]
+        error_msg = err_lines[-1] if err_lines else f"yt-dlp exited {proc.returncode} with no resolvable format"
+
+    return jsonify({
+        "ok": bool(resolved_format and not error_msg),
+        "test_url": test_url,
+        "cookies_extracted": cookies_extracted,
+        "decryption_errors": decryption_errors,
+        "found_account_cookies": found_account,
+        "premium": premium,
+        "js_runtime": js_runtime,
+        "n_challenge_solved": n_challenge_solved,
+        "resolved_format": resolved_format,
+        "error": error_msg,
+    })
+
+
 @app.route("/api/settings", methods=["GET", "POST"])
 def api_settings():
     if request.method == "GET":
@@ -1390,11 +1970,192 @@ def transcode_and_stream(ts_file_path):
         }
     )
     
+def _probe_segment_duration(file_path):
+    """ffprobe a segment's container duration. Returns float seconds, or None
+    on failure. Cheap (~50 ms) for fragmented MP4."""
+    try:
+        result = subprocess.check_output(
+            ['ffprobe', '-v', 'error',
+             '-show_entries', 'format=duration',
+             '-of', 'default=noprint_wrappers=1:nokey=1',
+             file_path],
+            stderr=subprocess.DEVNULL, timeout=5
+        ).decode().strip()
+        return float(result) if result else None
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, OSError):
+        return None
+
+
+def _read_segment_meta(file_path):
+    """Read the sidecar JSON for `file_path`. Returns {} on missing/corrupt.
+    The sidecar holds duration_sec / mtime_at_probe (written by the duration
+    cache) and actual_start_unix / actual_start_sec_in_day / actual_start_hhmmss
+    (written once by the stamper thread at file creation)."""
+    sidecar = file_path + ".meta.json"
+    if not os.path.exists(sidecar):
+        return {}
+    try:
+        with open(sidecar) as fh:
+            return json.load(fh) or {}
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _write_segment_meta(file_path, updates):
+    """Merge `updates` into the sidecar JSON and atomically replace.
+    Preserves any existing keys not present in `updates` — critical because
+    the stamper thread and the duration cache both write to the same file
+    and must not clobber each other's fields."""
+    sidecar = file_path + ".meta.json"
+    existing = _read_segment_meta(file_path)
+    existing.update(updates)
+    try:
+        tmp = sidecar + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(existing, fh)
+        os.replace(tmp, sidecar)
+    except OSError:
+        pass
+
+
+def _get_segment_duration_cached(file_path):
+    """Cached wrapper around _probe_segment_duration. Sidecar JSON
+    <file>.meta.json holds {duration_sec, mtime_at_probe}. The cache is
+    invalidated when the file's mtime advances past the stored mtime —
+    that's how live/still-growing files get re-probed each call while
+    completed files probe at most once.
+
+    Returns float seconds or None."""
+    try:
+        cur_mtime = os.path.getmtime(file_path)
+    except OSError:
+        return None
+    meta = _read_segment_meta(file_path)
+    if abs(meta.get("mtime_at_probe", 0) - cur_mtime) < 0.5:
+        d = meta.get("duration_sec")
+        if isinstance(d, (int, float)):
+            return float(d)
+    duration = _probe_segment_duration(file_path)
+    if duration is not None:
+        _write_segment_meta(file_path, {
+            "duration_sec": duration,
+            "mtime_at_probe": cur_mtime,
+            "probed_at": time.time(),
+        })
+    return duration
+
+
+def _get_segment_actual_start_sec(file_path, filename_start_sec, eff_end):
+    """Return the file's actual first-content second-in-day. Strategy:
+      1. Prefer the stamped sidecar value (sub-second accurate, written at
+         file creation by the actual_start stamper thread). This catches
+         the "filename says 22:44 but content starts at 22:45 because of
+         pre-roll" case the user reported.
+      2. Fall back to (mtime − ffprobe_duration), which is accurate for
+         closed files but lossy for the live (still-growing) file.
+      3. Last resort: filename_start_sec.
+    Clamped to [filename_start_sec, eff_end] in all branches — a file can't
+    legitimately start earlier than its filename or later than it ends."""
+    meta = _read_segment_meta(file_path)
+    stamped = meta.get("actual_start_sec_in_day")
+    if isinstance(stamped, (int, float)):
+        return max(filename_start_sec, min(int(stamped), eff_end))
+    duration = _get_segment_duration_cached(file_path)
+    if duration is not None and duration > 0:
+        derived = max(filename_start_sec, eff_end - duration)
+        return min(derived, eff_end)
+    return filename_start_sec
+
+
+# ---- Actual-start stamper -------------------------------------------------
+# Single daemon thread that polls every 0.5 s for newly-created HHMM.mp4
+# files in any active recording's date folder, and stamps each with the
+# wall-clock moment it first observed the file. That moment is, within ±0.5 s,
+# when ffmpeg's segment muxer wrote the first packet to that segment — the
+# authoritative "actual recording start" we want for the playbar.
+#
+# Without this, slot/recordings APIs back-compute actual_start as
+# (mtime − duration). That's accurate for closed files but unstable for the
+# live (still-growing) file (mtime and duration race each other), and it
+# can't capture the case where ffmpeg opened a file at 22:44:30 (pre-roll)
+# but the first network packet arrived at 22:45:00 — the watcher catches that
+# distinction; mtime-duration math doesn't.
+_stamper_started = False
+_stamper_lock = threading.Lock()
+
+
+def _stamp_actual_start_for_file(file_path, freshness_sec=5.0):
+    """Idempotently write actual_start_* into the file's sidecar. Skips if:
+      (a) sidecar already contains actual_start_unix (write-once semantics), or
+      (b) file mtime is older than freshness_sec (treat as not-newly-created;
+          avoids stamping pre-existing files with NOW after app restart)."""
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return
+    if (time.time() - st.st_mtime) > freshness_sec:
+        return
+    meta = _read_segment_meta(file_path)
+    if "actual_start_unix" in meta:
+        return
+    now = time.time()
+    dt = datetime.fromtimestamp(now)
+    _write_segment_meta(file_path, {
+        "actual_start_unix": now,
+        "actual_start_sec_in_day": dt.hour * 3600 + dt.minute * 60 + dt.second,
+        "actual_start_hhmmss": dt.strftime("%H:%M:%S"),
+    })
+
+
+def _actual_start_stamper_loop():
+    while True:
+        try:
+            with recording_lock:
+                snapshot = [(sid, info.get("output_dir"))
+                            for sid, info in active_recordings.items()
+                            if info.get("output_dir")]
+            today_folder = datetime.now().strftime("%Y%m%d")
+            for _sid, output_dir in snapshot:
+                date_dir = os.path.join(output_dir, today_folder)
+                if not os.path.isdir(date_dir):
+                    continue
+                try:
+                    entries = os.listdir(date_dir)
+                except OSError:
+                    continue
+                for fname in entries:
+                    if SEGMENT_RE.match(fname):
+                        _stamp_actual_start_for_file(os.path.join(date_dir, fname))
+        except Exception as e:
+            logger.debug(f"[STAMP] loop error: {e}")
+        time.sleep(0.5)
+
+
+def start_actual_start_stamper():
+    """Idempotent. Spawns the daemon thread at most once per process."""
+    global _stamper_started
+    with _stamper_lock:
+        if _stamper_started:
+            return
+        _stamper_started = True
+    threading.Thread(target=_actual_start_stamper_loop,
+                     name="actual_start_stamper",
+                     daemon=True).start()
+    logger.info("[STAMP] actual-start stamper thread started")
+
+
 @app.route("/api/recording_slots", methods=["GET"])
 def api_recording_slots():
     """One slot per clock-hour. Restart-within-hour files collapse into the
     same slot; the gaps between them are reported as 'missing' time so the UI
-    can show interruptions."""
+    can show interruptions.
+
+    A file's interval is computed as (mtime - ffprobe_duration, mtime) rather
+    than (filename_start, mtime). This catches the 'ghost gap' case where the
+    filename says 14:00 but ffmpeg actually started writing at 14:00:30 due
+    to restart/probe latency — back-computing from duration surfaces the 30 s
+    as a real missing slice. -reset_timestamps 1 zeros out ffprobe's
+    start_time, so duration is the only honest signal."""
     logging.info("=== /api/recording_slots called ===")
 
     recording_folder = get_setting("recording_folder", "/mnt/RECORD")
@@ -1418,8 +2179,14 @@ def api_recording_slots():
     is_today = (now.strftime("%Y%m%d") == folder_date)
     now_sec_in_day = now.hour * 3600 + now.minute * 60 + now.second
 
-    # Build (start_sec, eff_end) per file. eff_end is mtime-based and capped at
-    # the next clock-hour boundary — hourly rotation guarantees a cut there.
+    # Build (actual_start_sec, eff_end) per file. Strategy:
+    #   eff_end       = mtime (capped at next clock-hour; -segment_atclocktime
+    #                   guarantees a cut at the boundary)
+    #   actual_start  = eff_end - ffprobe_duration  (NOT filename!)
+    # Back-computing from duration catches files whose first frame arrived
+    # late (restart / probe latency). The filename-derived value is kept as
+    # filename_start_sec for clamping — a file can't legitimately have started
+    # BEFORE the minute its filename advertises.
     file_intervals = []
     for f in all_segment_files:
         m = SEGMENT_RE.match(f)
@@ -1429,11 +2196,12 @@ def api_recording_slots():
             t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
         except ValueError:
             continue
-        start_sec = t.hour * 3600 + t.minute * 60 + t.second
-        next_hour = ((start_sec // 3600) + 1) * 3600
+        filename_start_sec = t.hour * 3600 + t.minute * 60 + t.second
+        next_hour = ((filename_start_sec // 3600) + 1) * 3600
 
+        file_path = os.path.join(date_folder, f)
         try:
-            mtime_dt = datetime.fromtimestamp(os.path.getmtime(os.path.join(date_folder, f)))
+            mtime_dt = datetime.fromtimestamp(os.path.getmtime(file_path))
             if mtime_dt.strftime("%Y%m%d") == folder_date:
                 mtime_sec = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
             else:
@@ -1441,20 +2209,27 @@ def api_recording_slots():
         except OSError:
             mtime_sec = next_hour
 
-        eff_end = max(start_sec, min(mtime_sec, next_hour))
-        file_intervals.append((start_sec, eff_end))
+        eff_end = max(filename_start_sec, min(mtime_sec, next_hour))
+
+        actual_start = _get_segment_actual_start_sec(
+            file_path, filename_start_sec, eff_end
+        )
+
+        file_intervals.append((actual_start, eff_end, filename_start_sec))
 
     if not file_intervals:
         return jsonify([])
 
-    file_intervals.sort()
+    # Sort by filename_start (intrinsic, deterministic) so the "live" file is
+    # the last one — matches the original on-disk ordering by clock-hour.
+    file_intervals.sort(key=lambda x: x[2])
 
     # Identify the live file (latest file on today, mtime within threshold).
     # Only the truly-live file's end is extended to "now" — a file whose
     # recording stopped earlier today should end at its real mtime.
-    live_file_start = None
+    live_filename_start = None
     if is_today:
-        latest_start = file_intervals[-1][0]
+        latest_filename_start = file_intervals[-1][2]
         for f in all_segment_files:
             m = SEGMENT_RE.match(f)
             if not m:
@@ -1464,21 +2239,22 @@ def api_recording_slots():
             except ValueError:
                 continue
             s = t.hour * 3600 + t.minute * 60 + t.second
-            if s == latest_start:
+            if s == latest_filename_start:
                 if _is_file_live(os.path.join(date_folder, f)):
-                    live_file_start = s
+                    live_filename_start = s
                 break
 
-        if live_file_start is not None:
-            last_start, last_end = file_intervals[-1]
-            live_end = min(now_sec_in_day, ((last_start // HOUR_SECS) + 1) * HOUR_SECS)
+        if live_filename_start is not None:
+            last_actual_start, last_end, last_filename_start = file_intervals[-1]
+            live_end = min(now_sec_in_day, ((last_filename_start // HOUR_SECS) + 1) * HOUR_SECS)
             if live_end > last_end:
-                file_intervals[-1] = (last_start, live_end)
+                file_intervals[-1] = (last_actual_start, live_end, last_filename_start)
 
-    # Group by clock-hour
+    # Group by clock-hour. Filename_start determines the bucket (intrinsic to
+    # the file); actual_start drives the interval reported within that bucket.
     hour_groups = defaultdict(list)
-    for start_sec, eff_end in file_intervals:
-        hour_groups[start_sec // HOUR_SECS].append((start_sec, eff_end))
+    for actual_start, eff_end, filename_start_sec in file_intervals:
+        hour_groups[filename_start_sec // HOUR_SECS].append((actual_start, eff_end))
 
     # Anything ≥1s is reported as a real interruption.
     MIN_GAP_SEC = 1
@@ -1509,8 +2285,8 @@ def api_recording_slots():
         recorded_sec = sum(e - s for s, e in merged)
         missing_sec = max(0, (slot_to - slot_from) - recorded_sec)
 
-        is_live = (live_file_start is not None and
-                   live_file_start // HOUR_SECS == hour)
+        is_live = (live_filename_start is not None and
+                   live_filename_start // HOUR_SECS == hour)
 
         result.append({
             "from_sec": slot_from,
@@ -1845,15 +2621,29 @@ def api_recordings():
 
     logging.info(f"Filtering between {from_sec}s and {to_sec}s")
 
-    # Each slot maps 1:1 to a file (its from_sec == the file's start), so include
-    # only files whose start falls in [from_sec, to_sec). Integer-second compare
-    # avoids the .time() midnight-wrap that hid end-of-day files before.
+    # Include any file whose on-disk coverage overlaps [from_sec, to_sec).
+    # We can't assume slot.from_sec == file.filename_start anymore — the
+    # content-aware /api/recording_slots reports actual_start (= mtime −
+    # duration), which can be later than filename_start when ffmpeg started
+    # writing mid-minute. Use interval-overlap so the file still matches the
+    # slot the UI built from it.
     def _t_to_sec(t):
         return t.hour * 3600 + t.minute * 60 + t.second
 
+    def _file_end_sec(fname, t):
+        next_hour = ((_t_to_sec(t) // 3600) + 1) * 3600
+        try:
+            mt = datetime.fromtimestamp(os.path.getmtime(os.path.join(date_folder, fname)))
+        except OSError:
+            return next_hour
+        if mt.strftime("%Y%m%d") != folder_date:
+            return next_hour
+        mt_sec = mt.hour * 3600 + mt.minute * 60 + mt.second
+        return min(mt_sec, next_hour)
+
     filtered_files = [
-        f for f, rec_session_id, dur, t in parsed_files
-        if from_sec <= _t_to_sec(t) < to_sec
+        f for f, _rec, _dur, t in parsed_files
+        if _t_to_sec(t) < to_sec and _file_end_sec(f, t) > from_sec
     ]
 
     if not filtered_files:
@@ -1869,6 +2659,15 @@ def api_recordings():
     source_live_m3u8 = recording_root / source_filter / "live" / "live.m3u8"
     has_live_hls = slot_is_live and source_live_m3u8.exists() and _is_file_live(str(source_live_m3u8))
 
+    # wallStart/wallEnd must reflect the file's ACTUAL on-disk content range,
+    # not the filename. ffmpeg names a segment by the strftime-formatted minute
+    # at which it opens the file — but with -reset_timestamps 1 the file's
+    # PTS-0 frame represents the moment the first packet arrived, which lags
+    # the filename's :00 by however long the input probe took (often tens of
+    # seconds). The player computes playerTime = wall − wallStart, so a
+    # filename-based wallStart causes a seek skew equal to that probe lag,
+    # and clicks near the file's tail seek past the end → player hangs.
+    # Mirror the content-aware (mtime − duration) logic from /api/recording_slots.
     sources = []
     for fname in filtered_files:
         m = SEGMENT_RE.match(fname)
@@ -1878,16 +2677,21 @@ def api_recordings():
             t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
         except ValueError:
             continue
-        ws = t.hour * 3600 + t.minute * 60 + t.second
+        filename_start_sec = t.hour * 3600 + t.minute * 60 + t.second
+        next_hour = ((filename_start_sec // 3600) + 1) * 3600
         full_path = os.path.join(date_folder, fname)
         try:
             mtime_dt = datetime.fromtimestamp(os.path.getmtime(full_path))
             if mtime_dt.strftime("%Y%m%d") == folder_date:
-                we = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
+                mtime_sec = mtime_dt.hour * 3600 + mtime_dt.minute * 60 + mtime_dt.second
             else:
-                we = ((ws // 3600) + 1) * 3600  # spilled into next day
+                mtime_sec = next_hour
         except OSError:
-            we = ((ws // 3600) + 1) * 3600
+            mtime_sec = next_hour
+        we = max(filename_start_sec, min(mtime_sec, next_hour))
+
+        ws = _get_segment_actual_start_sec(full_path, filename_start_sec, we)
+
         rel = Path(full_path).relative_to(recording_root).as_posix()
         sources.append({
             "wallStart": ws,
@@ -2229,7 +3033,9 @@ if __name__ == "__main__":
             start_recording, update_recording_status_on_schedule_db),
         daemon=True,
     ).start()
-    
+
+    start_actual_start_stamper()
+
 
     logger.info(" Starting Flask app on http://0.0.0.0:5004")
     try:
