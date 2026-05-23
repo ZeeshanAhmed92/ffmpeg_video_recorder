@@ -322,9 +322,11 @@ def start_recording(schedule_data, multiDay, cached_codec=None):
     record_folder_name  = schedule_data["record_folder_name"]
 
     with recording_lock:
-        # 1 Same source_id already running → skip
+        # 1 Same source_id already running → skip, but correct any stale status
         if source_id in active_recordings:
             logger.warning(f"Recording already running for source_id {source_id}")
+            existing_pid = active_recordings[source_id]["process"].pid
+            update_recording_status_on_schedule_db(source_id, "running", "Recording already active", pid=existing_pid)
             return
 
         # 2 Same source_url already running → terminate old
@@ -768,6 +770,15 @@ def schedule_recording(schedule_data, cached_codec=None):
             with recording_lock:
                 recording_schedules[source_id] = (schedule_data, multi_day)
             start_recording(schedule_data, multiDay=multi_day, cached_codec=cached_codec)
+
+    # Pre-register in recording_schedules so the gap-checker monitors this source
+    # even before the first cron job fires. Without this, sources whose slot hasn't
+    # started yet are invisible to the gap-checker, so a failed cron start is never
+    # retried until next week. The stored multi_day is a placeholder — the gap-checker
+    # always calls _should_be_recording_now() to get the real value at restart time.
+    with recording_lock:
+        if source_id not in recording_schedules and merged:
+            recording_schedules[source_id] = (schedule_data, False)
 
 
 def resume_running_recordings():

@@ -140,7 +140,7 @@ def _gap_checker(active_recordings, recording_schedules, recording_lock,
     If the answer is "yes / no" — restart it.
     """
     while True:
-        time.sleep(60)
+        time.sleep(5)
         logger.debug("[GAP-CHECK] Running schedule gap check ...")
 
         # Snapshot so we don't hold the lock while doing I/O
@@ -314,6 +314,8 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
 
                 if sid in active_recordings:
                     logger.info("[SUPERVISOR] %s already recording by the time retry fired", sid)
+                    existing_pid = active_recordings[sid]["process"].pid
+                    update_status_fn(sid, "running", "Already recording (restarted by gap-checker)", pid=existing_pid)
                     return
 
                 logger.warning("[SUPERVISOR] %s restarting now (attempt #%d)", sid, attempt)
