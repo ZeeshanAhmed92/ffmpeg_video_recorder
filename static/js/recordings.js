@@ -626,6 +626,7 @@ function buildRecordingSlotsGallery(slots, container) {
     const missing = slot.missing_sec || 0;
     const gaps = Array.isArray(slot.gaps) ? slot.gaps : [];
     const isLive = !!slot.is_live;
+    const hasCorrupt = !!slot.has_corrupt;
 
     let missingHtml = '';
     if (missing > 0) {
@@ -638,10 +639,15 @@ function buildRecordingSlotsGallery(slots, container) {
       `;
     }
 
+    const corruptHtml = hasCorrupt
+      ? `<div class="slot-corrupt">✕ Contains unplayable file(s)</div>`
+      : '';
+
     const liveBadge = isLive ? `<span class="live-badge">● LIVE</span>` : '';
     const classes = ['thumbnail-card'];
     if (missing > 0) classes.push('has-gaps');
     if (isLive) classes.push('is-live');
+    if (hasCorrupt) classes.push('has-corrupt');
 
     html += `
       <div class="${classes.join(' ')}"
@@ -650,6 +656,7 @@ function buildRecordingSlotsGallery(slots, container) {
         <div class="time-info">
           <span class="time-range">${start} - ${end} ${liveBadge}</span>
           ${missingHtml}
+          ${corruptHtml}
         </div>
       </div>
     `;
@@ -930,9 +937,9 @@ function seekWithinCurrentSource(wall, player) {
   if (target === null || isNaN(target)) return;
 
   const dur = player.duration();
-  if (!src.isLive && !isNaN(dur) && dur > 0 && target > dur - 0.1) {
-    // Source is still extending (rare for archive .mp4 but harmless)
-    // — defer until duration grows.
+  if (!src.isLive && (isNaN(dur) || dur <= 0 || target > dur - 0.1)) {
+    // Defer if metadata not yet loaded (NaN/0) or target is beyond written
+    // duration (growing live-archive file).  onTimelineDurationChange retries.
     meta.pendingSeekWall = wall;
     return;
   }

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import glob
 import os
+import subprocess
 import time
 import threading
 import logging
@@ -308,7 +309,15 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
                         source_id, STALL_KILL_SEC,
                     )
                     try:
-                        proc.kill()
+                        # SIGTERM first: ffmpeg catches it and writes the moov
+                        # atom for the current segment before exiting, making
+                        # the file playable.  SIGKILL is the fallback if ffmpeg
+                        # doesn't exit within 5 s (e.g. stuck in a syscall).
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
                     except Exception as exc:
                         logger.error("[SUPERVISOR] kill failed for %s: %s", source_id, exc)
                 continue  # will be picked up on next poll once proc exits

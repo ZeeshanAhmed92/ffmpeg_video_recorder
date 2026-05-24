@@ -48,6 +48,10 @@ _starting_sources = set()
 
 recording_lock = threading.Lock()
 
+# Paths that failed faststart conversion this session — skipped on retries to
+# avoid log spam. Cleared on app restart so corrupt files get one fresh attempt.
+_faststart_skip: set = set()
+
 # Per-session live-HLS tail processes (tail+ffmpeg pairs). Killed when the
 # same session requests a new live slot, so we don't accumulate stragglers.
 _live_hls_processes = {}
@@ -2006,6 +2010,42 @@ def _has_moov_at_front(file_path):
         return False
 
 
+def _has_moov_anywhere(file_path):
+    """Return True if a moov box exists anywhere in the file (file is a valid playable MP4)."""
+    import struct
+    try:
+        with open(file_path, 'rb') as f:
+            while True:
+                header = f.read(8)
+                if len(header) < 8:
+                    return False
+                box_size = struct.unpack('>I', header[:4])[0]
+                box_type = header[4:8]
+                if box_type == b'moov':
+                    return True
+                if box_size < 8:
+                    return False
+                f.seek(box_size - 8, 1)
+    except Exception:
+        return False
+
+
+def _write_nomoov_marker(file_path):
+    """Create a sidecar <file>.nomoov marker so corrupt status survives restarts."""
+    try:
+        with open(file_path + ".nomoov", "w"):
+            pass
+    except OSError:
+        pass
+
+
+def _remove_nomoov_marker(file_path):
+    try:
+        os.remove(file_path + ".nomoov")
+    except OSError:
+        pass
+
+
 def _faststart_one(file_path):
     """Remux one completed MP4 segment to moov-at-front (faststart) in-place."""
     tmp = file_path + ".fstmp"
@@ -2017,12 +2057,19 @@ def _faststart_one(file_path):
         )
         if r.returncode == 0:
             os.replace(tmp, file_path)
+            _faststart_skip.discard(file_path)
+            _remove_nomoov_marker(file_path)
             logger.debug(f"[faststart] converted {file_path}")
         else:
+            # Conversion failed — add to skip set so we don't retry every cycle.
+            # Do NOT write .nomoov here: the file may have moov-at-end and be
+            # perfectly playable. .nomoov is only for genuinely moov-less files.
+            _faststart_skip.add(file_path)
             logger.warning(f"[faststart] ffmpeg failed for {file_path}")
             if os.path.exists(tmp):
                 os.remove(tmp)
     except Exception as e:
+        _faststart_skip.add(file_path)
         logger.warning(f"[faststart] error processing {file_path}: {e}")
         if os.path.exists(tmp):
             try:
@@ -2046,11 +2093,9 @@ def _faststart_worker():
             if not os.path.isdir(recording_folder):
                 continue
 
-            now = datetime.now()
-            current_hhmm = now.strftime("%H%M")
-            today_str = now.strftime("%Y%m%d")
+            today_str = datetime.now().strftime("%Y%m%d")
 
-            # Files currently being written (one per active recording)
+            # Source folders that have an active recording (output_dir = source folder)
             with recording_lock:
                 active_dirs = {info['output_dir'] for info in active_recordings.values()}
 
@@ -2065,20 +2110,39 @@ def _faststart_worker():
                     except ValueError:
                         continue
 
+                    # For an active source's today folder, the currently-written
+                    # segment is the lexicographically last HHMM.mp4 — ffmpeg
+                    # always opens new segments in forward time order.
+                    live_name = None
+                    if date_dir.name == today_str and str(source_dir) in active_dirs:
+                        seg_names = sorted(
+                            f.name for f in date_dir.glob("*.mp4")
+                            if SEGMENT_RE.match(f.name)
+                        )
+                        live_name = seg_names[-1] if seg_names else None
+
                     for mp4_file in sorted(date_dir.glob("*.mp4")):
                         m = SEGMENT_RE.match(mp4_file.name)
                         if not m:
                             continue
-                        # Skip the segment currently being written
-                        is_live = (
-                            date_dir.name == today_str
-                            and m.group(1) == current_hhmm
-                            and str(source_dir) in active_dirs
-                        )
-                        if is_live:
+                        if mp4_file.name == live_name:
                             continue
-                        if not _has_moov_at_front(str(mp4_file)):
-                            _faststart_one(str(mp4_file))
+                        fp = str(mp4_file)
+                        if _has_moov_at_front(fp):
+                            # Already faststart — remove any stale .nomoov marker
+                            # that may have been left by an older version of this code.
+                            _remove_nomoov_marker(fp)
+                            continue
+                        if not _has_moov_anywhere(fp):
+                            # Genuinely corrupt: no moov atom — mark once and skip forever.
+                            _write_nomoov_marker(fp)
+                            _faststart_skip.add(fp)
+                            continue
+                        # moov exists but is at the end — valid playable file.
+                        # Try to convert to faststart; on failure just skip (still playable).
+                        if fp in _faststart_skip:
+                            continue
+                        _faststart_one(fp)
         except Exception as e:
             logger.error(f"[faststart_worker] unexpected error: {e}")
 
@@ -2340,6 +2404,21 @@ def api_recording_slots():
     if not all_segment_files:
         return jsonify([])
 
+    # Collect hour-buckets that contain at least one file with a .nomoov marker
+    # (written by _faststart_one when ffmpeg can't read the file — no moov atom).
+    corrupt_hours = set()
+    for f in all_segment_files:
+        m = SEGMENT_RE.match(f)
+        if not m:
+            continue
+        if os.path.exists(os.path.join(date_folder, f + ".nomoov")):
+            try:
+                t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
+                fs = t.hour * 3600 + t.minute * 60 + t.second
+                corrupt_hours.add(fs // 3600)
+            except ValueError:
+                pass
+
     HOUR_SECS = 3600
     now = datetime.now()
     is_today = (now.strftime("%Y%m%d") == folder_date)
@@ -2463,6 +2542,7 @@ def api_recording_slots():
             "recorded_sec": recorded_sec,
             "missing_sec": missing_sec,
             "is_live": is_live,
+            "has_corrupt": hour in corrupt_hours,
         })
 
     logging.info(f"Generated {len(result)} hourly slot(s) for {source_filter} {date_filter}")

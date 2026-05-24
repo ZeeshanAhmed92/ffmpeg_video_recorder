@@ -191,7 +191,15 @@
       "Bash(ffprobe -v error -show_entries stream=codec_name,codec_type -of default=noprint_wrappers=1:nokey=1 /tmp/test_transcode.mp4)",
       "Bash(ffmpeg -y -f lavfi -i testsrc2=size=1280x720:rate=30 -t 5 -f mpegts -)",
       "Bash(ffmpeg -y -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=1000:sample_rate=48000 -t 5 -c:v libx264 -c:a aac -f segment -segment_time 300 -segment_format mp4 -strftime 0 /tmp/test_moov_end_%01d.mp4)",
-      "Bash(ffprobe -v error -show_entries format=duration -show_entries stream=codec_name /tmp/test_moov_end_0.mp4)"
+      "Bash(ffprobe -v error -show_entries format=duration -show_entries stream=codec_name /tmp/test_moov_end_0.mp4)",
+      "Bash(ffprobe -v error -show_entries format=duration,size -of json /mnt/disk1/test-recordings/CnbcAwaazYT/20260524/0600.mp4)",
+      "Bash(ffmpeg -y -i /mnt/disk1/test-recordings/CnbcAwaazYT/20260524/0600.mp4 -c copy -movflags +faststart /tmp/test_faststart.mp4)",
+      "Bash(ffmpeg -y -i /mnt/disk1/test-recordings/NdtvIndiaYT/20260524/0700.mp4 -c copy -movflags +faststart /tmp/test2.mp4)",
+      "Bash(ffmpeg -y -i /mnt/disk1/test-recordings/CnbcTv18/20260524/0700.mp4 -c copy -movflags +faststart /tmp/test3.mp4)",
+      "Bash(python3 -)",
+      "Bash(sqlite3 /home/securetv/Projects/ffmpeg_video_recorder/app_database.db \"SELECT id, name, url, record_folder_name FROM input_sources WHERE name LIKE '%ABP%' OR record_folder_name LIKE '%ABP%' OR name LIKE '%abp%';\")",
+      "Bash(sqlite3 /home/securetv/Projects/ffmpeg_video_recorder/app_database.db \"SELECT id, name, url, record_folder_name, codec FROM input_sources WHERE name LIKE '%ABP%' OR record_folder_name LIKE '%ABP%';\")",
+      "Bash(python3 -c \"import sqlite3; c=sqlite3.connect\\('/home/securetv/Projects/ffmpeg_video_recorder/app_database.db'\\); print\\(c.execute\\('SELECT id, name, url, record_folder_name, codec FROM input_sources WHERE name LIKE \\\\\"%ABP%\\\\\" OR record_folder_name LIKE \\\\\"%ABP%\\\\\"'\\).fetchall\\(\\)\\)\")"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings",

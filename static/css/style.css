@@ -618,6 +618,8 @@ select option { background: var(--surface-3); color: var(--text-1); }
 .thumbnail-card .slot-missing { display: block; font-size: 10px; font-weight: 600; color: #f59e0b; margin-top: 2px; }
 .thumbnail-card .gap-item { font-size: 9.5px; color: #fbbf24; margin-top: 1px; }
 .thumbnail-card.is-live { border-color: #dc2626; }
+.thumbnail-card.has-corrupt { border-color: #7c3aed; }
+.thumbnail-card .slot-corrupt { display: block; font-size: 10px; font-weight: 600; color: #a78bfa; margin-top: 2px; }
 .thumbnail-card .live-badge {
   display: inline-block;
   margin-left: 6px;
