@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, send_from_directory
+from flask import Flask, render_template, request, jsonify, send_from_directory, Response
 import sqlite3
 import threading
 import time
@@ -634,18 +634,27 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         *input_flags,
         "-i", ingest_url,
 
-        # Output 1: hourly MP4 archive. Standard (non-fragmented) MP4 with
-        # +faststart — when ffmpeg closes each segment (rotation or stop),
-        # it rewrites the file with moov at the front, full sample tables,
-        # cleanly seekable. The previous fragmented +empty_moov layout caused
-        # browser "playback aborted due to corruption" errors and unreliable
-        # `ended` events because the moov had no sample tables.
+        # Output 1: hourly MP4 archive — regular (non-fragmented) MP4, moov at end.
         #
-        # Trade-off: the currently-being-written segment file is NOT a valid
-        # standalone MP4 until rotation closes it. That's intentional — the
-        # live HLS folder (Output 2 below) is what /api/recordings substitutes
-        # in for the live-tail of the slot, so users still get scrubback
-        # without depending on the live archive file being playable.
+        # No movflags are set here. ffmpeg writes the mdat body first and appends
+        # the moov atom when the segment closes. This means:
+        #   • No second-pass file rewrite at rotation → no hour-boundary crash.
+        #   • Completed segments are valid, fully-seekable MP4s (moov at end).
+        #   • Modern browsers issue a Range request to fetch moov from the tail
+        #     and then play/seek normally — Flask's send_file supports Range.
+        #   • A background faststart thread (_faststart_worker) converts closed
+        #     segments to moov-at-front shortly after rotation for optimal
+        #     browser first-byte-time (see below).
+        #
+        # Why NOT +faststart inline: ffmpeg's faststart second pass creates a
+        # full-size temp copy of the ≈1 GB closed segment, blocking the muxer
+        # loop. This caused ffmpeg to exit code 1 at every hour boundary,
+        # triggering a supervisor restart and a ~32 s gap in the next segment.
+        #
+        # Why NOT empty_moov (fMP4): empty_moov writes the initial moov once
+        # for the first segment file only. Rotation segments start with bare
+        # moof+mdat — ffprobe reports "moov atom not found" and browsers
+        # cannot play them at all.
         "-map", "0",
         "-c:v", "copy",
         "-c:a", "copy",
@@ -655,7 +664,6 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         "-segment_atclocktime", "1",
         "-reset_timestamps", "1",
         "-segment_format", "mp4",
-        "-segment_format_options", "movflags=+faststart",
         "-strftime", "1",
         "-strftime_mkdir", "1",
         "-flush_packets", "1",
@@ -1903,12 +1911,18 @@ def serve_recording(filename):
 
     # 2️⃣ Else → real recordings folder
     recording_path = recording_root / filename
-    if recording_path.exists():
-        return _serve(recording_path.parent, recording_path.name)
+    if not recording_path.exists():
+        logger.warning(f"Recording not found: {filename}")
+        return "File not found", 404
 
-    # 3️⃣ Not found
-    logger.warning(f"Recording not found: {filename}")
-    return "File not found", 404
+    # 3️⃣ MPEG-2 MP4 files cannot be decoded by browsers — transcode on-the-fly.
+    if filename.endswith(".mp4"):
+        codec = _get_source_codec_for_path(filename)
+        if codec == 'mpeg2video':
+            logger.info(f"Transcoding MPEG-2 → H.264 for playback: {filename}")
+            return transcode_mp4_and_stream(str(recording_path))
+
+    return _serve(recording_path.parent, recording_path.name)
 
 
 def serve_transcoded_playlist(full_path, filename):
@@ -1969,7 +1983,159 @@ def transcode_and_stream(ts_file_path):
             'Content-Type': 'video/mp2t'
         }
     )
-    
+
+def _has_moov_at_front(file_path):
+    """Return True if the MP4 file has a moov atom before its mdat (faststart layout)."""
+    import struct
+    try:
+        with open(file_path, 'rb') as f:
+            while True:
+                header = f.read(8)
+                if len(header) < 8:
+                    return False
+                box_size = struct.unpack('>I', header[:4])[0]
+                box_type = header[4:8]
+                if box_type == b'moov':
+                    return True
+                if box_type in (b'mdat', b'moof'):
+                    return False  # hit data before moov
+                if box_size < 8:
+                    return False
+                f.seek(box_size - 8, 1)
+    except Exception:
+        return False
+
+
+def _faststart_one(file_path):
+    """Remux one completed MP4 segment to moov-at-front (faststart) in-place."""
+    tmp = file_path + ".fstmp"
+    try:
+        r = subprocess.run(
+            ['ffmpeg', '-y', '-i', file_path,
+             '-c', 'copy', '-movflags', '+faststart', tmp],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600
+        )
+        if r.returncode == 0:
+            os.replace(tmp, file_path)
+            logger.debug(f"[faststart] converted {file_path}")
+        else:
+            logger.warning(f"[faststart] ffmpeg failed for {file_path}")
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    except Exception as e:
+        logger.warning(f"[faststart] error processing {file_path}: {e}")
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _faststart_worker():
+    """Background thread: convert completed hourly segments to faststart layout.
+
+    Runs every 3 minutes.  For each closed (non-current-hour) HHMM.mp4 that
+    has moov at the end, runs `ffmpeg -c copy -movflags +faststart` in-place.
+    Files actively being written by ffmpeg are skipped.
+    """
+    import struct
+    while True:
+        try:
+            time.sleep(180)
+            recording_folder = get_setting("recording_folder", "/mnt/RECORD")
+            if not os.path.isdir(recording_folder):
+                continue
+
+            now = datetime.now()
+            current_hhmm = now.strftime("%H%M")
+            today_str = now.strftime("%Y%m%d")
+
+            # Files currently being written (one per active recording)
+            with recording_lock:
+                active_dirs = {info['output_dir'] for info in active_recordings.values()}
+
+            for source_dir in Path(recording_folder).iterdir():
+                if not source_dir.is_dir():
+                    continue
+                for date_dir in source_dir.iterdir():
+                    if not date_dir.is_dir():
+                        continue
+                    try:
+                        datetime.strptime(date_dir.name, "%Y%m%d")
+                    except ValueError:
+                        continue
+
+                    for mp4_file in sorted(date_dir.glob("*.mp4")):
+                        m = SEGMENT_RE.match(mp4_file.name)
+                        if not m:
+                            continue
+                        # Skip the segment currently being written
+                        is_live = (
+                            date_dir.name == today_str
+                            and m.group(1) == current_hhmm
+                            and str(source_dir) in active_dirs
+                        )
+                        if is_live:
+                            continue
+                        if not _has_moov_at_front(str(mp4_file)):
+                            _faststart_one(str(mp4_file))
+        except Exception as e:
+            logger.error(f"[faststart_worker] unexpected error: {e}")
+
+
+def transcode_mp4_and_stream(mp4_file_path):
+    """Transcode an MPEG-2 MP4 to H.264 fragmented MP4 on-the-fly for browser playback."""
+    def generate():
+        process = subprocess.Popen([
+            'ffmpeg', '-i', mp4_file_path,
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
+            '-c:a', 'aac', '-b:a', '128k',
+            '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+            '-f', 'mp4', '-'
+        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            while True:
+                chunk = process.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+    return Response(generate(), mimetype='video/mp4',
+                    headers={'Cache-Control': 'no-cache'})
+
+def _get_source_codec_for_path(filename):
+    """Return the primary video codec for a recording URL path.
+
+    filename is the tail after /recordings_rout/, e.g.
+    '<record_folder_name>/<YYYYMMDD>/<HHMM>.mp4'.  The first path component
+    is the record_folder_name stored in input_sources.
+
+    The DB value may contain multiple newline-separated codec names (one per
+    video PID detected by ffprobe).  Returns the first non-empty one.
+    """
+    parts = filename.split('/')
+    if not parts:
+        return None
+    source_folder = parts[0]
+    row = query_db(
+        "SELECT codec FROM input_sources WHERE record_folder_name=?",
+        [source_folder], one=True
+    )
+    if not row or not row['codec']:
+        return None
+    # codec may be 'mpeg2video\nmpeg2video' — take the first non-empty line
+    for line in row['codec'].splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return None
+
 def _probe_segment_duration(file_path):
     """ffprobe a segment's container duration. Returns float seconds, or None
     on failure. Cheap (~50 ms) for fragmented MP4."""
@@ -3036,10 +3202,11 @@ if __name__ == "__main__":
 
     start_actual_start_stamper()
 
+    threading.Thread(target=_faststart_worker, daemon=True, name="faststart-worker").start()
 
-    logger.info(" Starting Flask app on http://0.0.0.0:5004")
+    logger.info(" Starting Flask app on http://0.0.0.0:5000")
     try:
-        app.run(host="0.0.0.0", port=5004, debug=False, use_reloader=False)
+        app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
     finally:
         # Close all thread-local connections
         if hasattr(thread_local, "db_conn"):
