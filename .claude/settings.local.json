@@ -207,7 +207,14 @@
       "Bash(pyenv shell *)",
       "Read(//home/aorus/.pyenv/versions/**)",
       "Bash(/home/aorus/.pyenv/versions/recorder/bin/python -c \"import flask; print\\(flask.__version__\\)\")",
-      "Bash(/home/aorus/.pyenv/versions/recorder/bin/python -c ' *)"
+      "Bash(/home/aorus/.pyenv/versions/recorder/bin/python -c ' *)",
+      "Bash(timeout 10 ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,bit_rate -of json \"udp://@224.2.2.110:2110\")",
+      "Bash(timeout 15 ffmpeg -i \"udp://@224.2.2.110:2110\" -t 5 -c copy /tmp/test_mobile2.mp4)",
+      "Bash(mkdir -p /tmp/test_mobile2/live)",
+      "Bash(timeout 20 ffmpeg -nostdin -y -i udp://@224.2.2.110:2110 -map 0 -c:v copy -c:a copy -f segment -segment_time 30 -segment_atclocktime 0 -reset_timestamps 1 -segment_format mp4 -strftime 1 -strftime_mkdir 1 -flush_packets 1 %Y%m%d/%H%M.mp4 -map 0 -c:v copy -c:a aac -b:a 128k -f hls -hls_time 2 -hls_list_size 1800 -hls_flags delete_segments+omit_endlist+independent_segments+temp_file -hls_segment_filename live/seg_%05d.ts live/live.m3u8)",
+      "Bash(echo \"EXIT CODE: $?\")",
+      "Bash(timeout 20 ffmpeg -nostdin -y -fflags +discardcorrupt+genpts -analyzeduration 10000000 -probesize 5000000 -i udp://@224.2.2.110:2110 -map 0 -c:v copy -c:a copy -f segment -segment_time 30 -segment_atclocktime 0 -reset_timestamps 1 -segment_format mp4 -strftime 1 -strftime_mkdir 1 -flush_packets 1 %Y%m%d/%H%M.mp4 -map 0 -c:v copy -c:a aac -b:a 128k -f hls -hls_time 2 -hls_list_size 1800 -hls_flags delete_segments+omit_endlist+independent_segments+temp_file -hls_segment_filename live/seg_%05d.ts live/live.m3u8)",
+      "Bash(timeout 20 ffmpeg -nostdin -y -fflags +discardcorrupt+genpts -analyzeduration 2000000 -probesize 1000000 -i udp://@224.2.2.110:2110 -map 0 -c:v copy -c:a aac -b:a 128k -f segment -segment_time 30 -segment_atclocktime 0 -reset_timestamps 1 -segment_format mp4 -strftime 1 -strftime_mkdir 1 -flush_packets 1 %Y%m%d/%H%M.mp4 -map 0 -c:v copy -c:a aac -b:a 128k -f hls -hls_time 2 -hls_list_size 1800 -hls_flags delete_segments+omit_endlist+independent_segments+temp_file -hls_segment_filename live/seg_%05d.ts live/live.m3u8)"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings",

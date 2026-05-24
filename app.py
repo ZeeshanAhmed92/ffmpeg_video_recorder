@@ -424,6 +424,24 @@ def detect_stream_codec(source_url):
         logger.warning(f"ffprobe codec detection failed for {source_url}: {e}")
         return None
 
+
+def detect_audio_codec(source_url):
+    """Detect audio codec of a live stream using ffprobe. Returns codec name (e.g. 'mp3', 'aac', 'ac3') or None."""
+    try:
+        result = subprocess.check_output([
+            'ffprobe', '-v', 'error',
+            '-timeout', '15000000',
+            '-select_streams', 'a:0',
+            '-show_entries', 'stream=codec_name',
+            '-of', 'default=noprint_wrappers=1:nokey=1',
+            source_url
+        ], timeout=15, stderr=subprocess.DEVNULL).decode().strip().lower()
+        logger.info(f"Detected audio codec: {result} for {source_url}")
+        return result
+    except Exception as e:
+        logger.warning(f"ffprobe audio codec detection failed for {source_url}: {e}")
+        return None
+
 def get_aspect_ratio_bsf(codec):
     """Return correct aspect ratio bitstream filter args based on codec"""
     if codec == 'h264':
@@ -641,6 +659,8 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             logger.info("YouTube: no cookies configured — anonymous extraction")
         ingest_url = "pipe:0"
         aspect_bsf = []  # YouTube streams are already correctly tagged
+        audio_codec = None
+        mp4_audio_flags = ["-c:a", "copy"]
     else:
         ingest_url = source_url
         # Codec lookup order: caller-provided → DB cache → live ffprobe.
@@ -661,6 +681,11 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             if codec:
                 execute_db("UPDATE input_sources SET codec=? WHERE id=?", [codec, source_id])
         aspect_bsf = get_aspect_ratio_bsf(codec)
+        audio_codec = detect_audio_codec(source_url)
+        # mp3 in MPEG-TS often lacks sample-rate/channel info in the container
+        # headers; the segment muxer fails with "sample rate not set" when trying
+        # to write the MP4 moov header. Transcode to AAC to avoid this.
+        mp4_audio_flags = ["-c:a", "aac", "-b:a", "128k"] if audio_codec == "mp3" else ["-c:a", "copy"]
 
     #cpu recording command
     is_youtube_source = yt_cmd is not None
@@ -709,7 +734,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         # cannot play them at all.
         "-map", "0",
         "-c:v", "copy",
-        "-c:a", "copy",
+        *mp4_audio_flags,
         *aspect_bsf,
         "-f", "segment",
         "-segment_time", "3600",
