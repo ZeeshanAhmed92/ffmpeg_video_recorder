@@ -57,15 +57,52 @@ _faststart_skip: set = set()
 _live_hls_processes = {}
 _live_hls_lock = threading.Lock()
 
+# Per-session, per-source live H.264 transcoders: MPEG-2 sources need on-the-fly
+# transcoding to be playable in browsers (MSE / hls.js can't decode mpeg2video).
+# Keyed by (session_id, source_folder_name) → {"proc", "m3u8", "out_dir", "last_seen"}.
+# Idempotent on /api/recordings polls: existing live process is reused while
+# alive, and the reaper kills it ~60 s after the last poll (tab closed).
+_live_h264_sessions = {}
+_live_h264_lock = threading.Lock()
+LIVE_H264_IDLE_KILL_SEC = 90
+
+# Cached NVENC availability — probed once via nvidia-smi. Used by the live
+# transcoder to pick h264_nvenc vs libx264.
+_nvenc_available_cache = None
+
+
+def _nvenc_available() -> bool:
+    global _nvenc_available_cache
+    if _nvenc_available_cache is None:
+        try:
+            subprocess.check_output(
+                ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+                stderr=subprocess.DEVNULL, timeout=3,
+            )
+            _nvenc_available_cache = True
+        except Exception:
+            _nvenc_available_cache = False
+    return _nvenc_available_cache
+
 # A file is considered "live" if its mtime was updated this recently.
 LIVE_FILE_MTIME_THRESHOLD_SEC = 30
 
 
-# Recorded segment filename convention: HHMM.mp4 (clock-hour of segment start).
-# Segments always align to clock hours (-segment_atclocktime 1), so seconds are
-# always 00; HHMM is sufficient and produces clean names: 0000.mp4, 0100.mp4 …
+# Recorded segment filename convention:
+#   * HH00.mp4         — currently-being-written "head" file for hour HH.
+#                        New recordings ALWAYS use the HH00 (hour-bucketed)
+#                        name; the minute slot is always 00 because the file
+#                        opens at clock-hour rotation.
+#   * HH00_p<N>.mp4    — earlier part of hour HH, renamed out of the way when
+#                        a fresh run reopened the same hour (e.g. after a
+#                        crash mid-hour). N starts at 1 and increments.
+#   * HHMM.mp4 (legacy) — older recordings created before the hour-bucketed
+#                         naming change. The regex still matches them so the
+#                         player can browse historical data.
+# group(1) is the HHMM prefix (always HH00 for new files), group(2) is the
+# optional part number ("1", "2", ...) or None for the live head.
 SEGMENT_EXT = ".mp4"
-SEGMENT_RE = re.compile(r"^(\d{4})\.mp4$")
+SEGMENT_RE = re.compile(r"^(\d{4})(?:_p(\d+))?\.mp4$")
 SEGMENT_TIME_FMT = "%H%M"
 
 
@@ -540,7 +577,18 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
     # live playback without per-viewer tail/pipe ffmpeg.
     live_folder = os.path.join(source_folder, "live")
     os.makedirs(live_folder, exist_ok=True)
-    
+
+    # Hour-bucketed naming: ffmpeg's segment muxer will open today_folder/HH00.mp4
+    # at launch (we pass %H00.mp4 below). If that file already exists, it's a
+    # carry-over from a previous run that crashed mid-hour — clean exits roll
+    # into the NEXT hour's file (HH+1, 00), they never reopen the same one.
+    # Rename it to HH00_p<N>.mp4 so the fresh run gets an empty HH00.mp4, and
+    # record both parts in HH00.hour.json so the player bar can show the gap.
+    current_hour = now.hour
+    _rename_head_to_part(today_folder, current_hour)
+    _append_hour_part(today_folder, current_hour,
+                      f"{current_hour:02d}00.mp4", ended_reason="live")
+
 
     # yt-dlp pipe: for YouTube sources we run yt-dlp as a sidecar that writes
     # the live MPEG-TS stream to stdout, and ffmpeg reads it from stdin via
@@ -671,7 +719,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         "-strftime", "1",
         "-strftime_mkdir", "1",
         "-flush_packets", "1",
-        "%Y%m%d/%H%M.mp4",
+        "%Y%m%d/%H00.mp4",
 
         # Output 2: live HLS (MPEG-TS, ~1-hour rolling window). Browsers
         # play this directly via /api/recordings; no per-viewer ffmpeg needed.
@@ -736,7 +784,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         "-strftime", "1",
         "-strftime_mkdir", "1",
         "-flush_packets", "1",
-        "%Y%m%d/%H%M.mp4",
+        "%Y%m%d/%H00.mp4",
     ]
 
     logging.info(f"🎬 Starting HLS recording for {source_url} "
@@ -860,34 +908,73 @@ PREROLL_SEC = 30
 
 
 def _cron_cleanup_preroll(source_id, record_folder_name, preroll_hhmm):
-    """Delete the pre-roll segment file for a hour-aligned slot. Fires ~60 s
-    after slot start so the segment muxer has cut at the hour and closed the
-    file. Looks in today's date folder first, then yesterday's (covers slots
-    starting at 00:00 whose pre-roll lands on the previous day)."""
+    """Delete the pre-roll throwaway content for a hour-aligned slot. Fires
+    ~60 s after slot start so the segment muxer has already rotated at the
+    hour boundary and the pre-roll file is closed.
+
+    With hour-bucketed naming, the pre-roll file lives in the PREVIOUS hour's
+    bucket: a slot starting at 23:00 has its pre-roll ffmpeg open
+    YYYYMMDD/2200.mp4 (or a 2200_p<N>.mp4 if 2200.mp4 already existed). We
+    find the throwaway by looking up parts of hour HH-1 whose actual_start
+    falls in the 90 s window before the slot start. Legacy HHMM.mp4 files
+    are also cleaned via the original filename match as a fallback.
+    """
     recording_folder = get_setting("recording_folder", "/mnt/RECORD")
-    today = datetime.now()
-    yesterday = today - timedelta(days=1)
-    candidates = [
-        os.path.join(recording_folder, record_folder_name,
-                     today.strftime("%Y%m%d"), f"{preroll_hhmm}.mp4"),
-        os.path.join(recording_folder, record_folder_name,
-                     yesterday.strftime("%Y%m%d"), f"{preroll_hhmm}.mp4"),
-    ]
-    for target in candidates:
-        if not os.path.exists(target):
-            continue
-        try:
-            os.remove(target)
-            logger.info(f"[PREROLL] Deleted pre-roll file: {target}")
-        except OSError as e:
-            logger.warning(f"[PREROLL] Failed to delete {target}: {e}")
-        sidecar = target + ".meta.json"
-        if os.path.exists(sidecar):
-            try:
-                os.remove(sidecar)
-            except OSError:
-                pass
+    now = datetime.now()
+    slot_hour = now.hour  # slot started at top of this hour
+    if slot_hour == 0:
+        prev_hour = 23
+        prev_day = now - timedelta(days=1)
+    else:
+        prev_hour = slot_hour - 1
+        prev_day = now
+    date_folder = os.path.join(recording_folder, record_folder_name,
+                               prev_day.strftime("%Y%m%d"))
+    if not os.path.isdir(date_folder):
         return
+
+    def _delete_file_with_sidecars(path):
+        for p in (path, path + ".meta.json", path + ".nomoov"):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError as exc:
+                    logger.warning(f"[PREROLL] Failed to delete {p}: {exc}")
+
+    # Legacy path: an old recording named e.g. 2259.mp4 (HHMM, not hour-bucketed).
+    legacy_target = os.path.join(date_folder, f"{preroll_hhmm}.mp4")
+    if os.path.exists(legacy_target):
+        _delete_file_with_sidecars(legacy_target)
+        logger.info(f"[PREROLL] Deleted legacy pre-roll file: {legacy_target}")
+        # fall through — a fresh hour.json-tracked part may also exist.
+
+    # Hour-bucketed path: drop parts of prev_hour whose actual_start is in
+    # the pre-roll window (slot_start − 90 s .. slot_start).
+    slot_start_dt = now.replace(minute=0, second=0, microsecond=0)
+    slot_start_unix = slot_start_dt.timestamp()
+    data = _read_hour_meta(date_folder, prev_hour)
+    parts = data.get("parts", [])
+    if not parts:
+        return
+    to_drop = []
+    for p in parts:
+        asu = p.get("actual_start_unix")
+        if isinstance(asu, (int, float)) and slot_start_unix - 90 <= asu < slot_start_unix:
+            to_drop.append(p)
+    if not to_drop:
+        return
+    for p in to_drop:
+        fname = p.get("file")
+        if not fname:
+            continue
+        target = os.path.join(date_folder, fname)
+        _delete_file_with_sidecars(target)
+        logger.info(f"[PREROLL] Cleaned pre-roll part: {target}")
+    with _hour_meta_lock:
+        data = _read_hour_meta(date_folder, prev_hour)
+        data["parts"] = [p for p in data.get("parts", []) if p not in to_drop]
+        _write_hour_meta(date_folder, prev_hour, data)
+    return
 
 def time_to_seconds(t):
     h, m, s = map(int, t.split(":"))
@@ -2216,6 +2303,158 @@ def _probe_segment_duration(file_path):
         return None
 
 
+# ---- Per-hour metadata (HH00.hour.json) -----------------------------------
+# Authoritative source-of-truth for the hour-slot timeline. Each recording
+# hour gets one JSON file listing all parts (the live head HH00.mp4 + any
+# earlier HH00_p<N>.mp4 part files from crash-restarts), each with its
+# stamped actual_start and ffprobe duration. The slot/recordings API reads
+# this to build the merged-interval + gap timeline that the player renders.
+# Older recordings (no hour.json yet) fall through to the legacy scan-by-file
+# path so historical browsing keeps working.
+
+_hour_meta_lock = threading.Lock()
+
+
+def _hour_meta_path(date_folder, hour):
+    return os.path.join(date_folder, f"{int(hour):02d}00.hour.json")
+
+
+def _read_hour_meta(date_folder, hour):
+    path = _hour_meta_path(date_folder, hour)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as fh:
+            return json.load(fh) or {}
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _write_hour_meta(date_folder, hour, data):
+    path = _hour_meta_path(date_folder, hour)
+    data["updated_at"] = time.time()
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning(f"[HOUR-META] write {path} failed: {exc}")
+
+
+def _ensure_hour_meta_struct(date_folder, hour):
+    data = _read_hour_meta(date_folder, hour)
+    if not data:
+        data = {
+            "hour": int(hour),
+            "hour_start_sec_in_day": int(hour) * 3600,
+            "parts": [],
+        }
+    data.setdefault("parts", [])
+    return data
+
+
+def _append_hour_part(date_folder, hour, file_basename, ended_reason="live"):
+    """Idempotently add a part entry. No-op if one already exists for this
+    file. actual_start/duration are left null — the stamper fills them in
+    once the file is on disk and stable."""
+    with _hour_meta_lock:
+        data = _ensure_hour_meta_struct(date_folder, hour)
+        for p in data["parts"]:
+            if p.get("file") == file_basename:
+                return
+        data["parts"].append({
+            "file": file_basename,
+            "actual_start_unix": None,
+            "actual_start_sec_in_day": None,
+            "duration_sec": None,
+            "ended_reason": ended_reason,
+        })
+        _write_hour_meta(date_folder, hour, data)
+
+
+def _update_hour_part(date_folder, hour, file_basename, **updates):
+    """Patch fields on a specific part entry. Creates the entry if missing
+    (covers files that pre-date the hour.json convention or the rare race
+    where the stamper sees the file before _start_recording_inner appended
+    it)."""
+    if not updates:
+        return
+    with _hour_meta_lock:
+        data = _ensure_hour_meta_struct(date_folder, hour)
+        for p in data["parts"]:
+            if p.get("file") == file_basename:
+                p.update(updates)
+                _write_hour_meta(date_folder, hour, data)
+                return
+        entry = {
+            "file": file_basename,
+            "actual_start_unix": None,
+            "actual_start_sec_in_day": None,
+            "duration_sec": None,
+            "ended_reason": "live",
+        }
+        entry.update(updates)
+        data["parts"].append(entry)
+        _write_hour_meta(date_folder, hour, data)
+
+
+def _rename_head_to_part(date_folder, hour):
+    """If <date>/HH00.mp4 exists from a previous run, rename it to the next
+    free HH00_p<N>.mp4 (and rename its sidecar). Patches the hour.json entry
+    to point to the new filename and flips ended_reason: "live" → "crash"
+    (any reopen mid-hour means ffmpeg didn't cleanly close — clean exits
+    only happen on the hour boundary, where ffmpeg opens a NEW HH00 file
+    in the next hour, not the same one). Returns the new basename or None."""
+    head_name = f"{int(hour):02d}00.mp4"
+    head_path = os.path.join(date_folder, head_name)
+    if not os.path.exists(head_path):
+        return None
+    n = 1
+    while os.path.exists(os.path.join(date_folder, f"{int(hour):02d}00_p{n}.mp4")):
+        n += 1
+    new_name = f"{int(hour):02d}00_p{n}.mp4"
+    new_path = os.path.join(date_folder, new_name)
+    try:
+        os.rename(head_path, new_path)
+    except OSError as exc:
+        logger.warning(f"[HOUR-META] rename {head_path} → {new_path} failed: {exc}")
+        return None
+    old_sidecar = head_path + ".meta.json"
+    if os.path.exists(old_sidecar):
+        try:
+            os.rename(old_sidecar, new_path + ".meta.json")
+        except OSError:
+            pass
+    nomoov = head_path + ".nomoov"
+    if os.path.exists(nomoov):
+        try:
+            os.rename(nomoov, new_path + ".nomoov")
+        except OSError:
+            pass
+    with _hour_meta_lock:
+        data = _ensure_hour_meta_struct(date_folder, hour)
+        patched = False
+        for p in data["parts"]:
+            if p.get("file") == head_name:
+                p["file"] = new_name
+                if p.get("ended_reason") == "live":
+                    p["ended_reason"] = "crash"
+                patched = True
+                break
+        if not patched:
+            data["parts"].append({
+                "file": new_name,
+                "actual_start_unix": None,
+                "actual_start_sec_in_day": None,
+                "duration_sec": None,
+                "ended_reason": "crash",
+            })
+        _write_hour_meta(date_folder, hour, data)
+    logger.info(f"[HOUR-META] Renamed crash head {head_name} → {new_name}")
+    return new_name
+
+
 def _read_segment_meta(file_path):
     """Read the sidecar JSON for `file_path`. Returns {} on missing/corrupt.
     The sidecar holds duration_sec / mtime_at_probe (written by the duration
@@ -2337,6 +2576,101 @@ def _stamp_actual_start_for_file(file_path, freshness_sec=5.0):
     })
 
 
+def _maintain_hour_meta_for_folder(date_dir):
+    """Walk a date folder once and refresh HH00.hour.json for every hour
+    that has at least one segment file on disk. Idempotent — each call is
+    cheap (sidecar reads cached, ffprobe results cached via _get_segment_*).
+
+    Fields populated from the per-file sidecar:
+      • actual_start_unix / actual_start_sec_in_day  (stamped on creation)
+      • duration_sec  (ffprobe cache; live head approximated from mtime)
+
+    ended_reason transitions:
+      • "live" → "rollover" once the hour is no longer the current clock
+        hour AND a later hour's file exists (clean rotation by ffmpeg).
+      • "live" → "stopped" once the hour is no longer the current clock
+        hour AND no later file exists (recording ended cleanly within the
+        hour). "crash" entries are set at rename time and never auto-changed.
+    """
+    try:
+        entries = os.listdir(date_dir)
+    except OSError:
+        return
+
+    by_hour = defaultdict(list)
+    for fname in entries:
+        m = SEGMENT_RE.match(fname)
+        if not m:
+            continue
+        try:
+            hour = int(m.group(1)[:2])
+        except ValueError:
+            continue
+        by_hour[hour].append(fname)
+    if not by_hour:
+        return
+
+    now_ts = time.time()
+    today_str = datetime.now().strftime("%Y%m%d")
+    folder_is_today = os.path.basename(date_dir.rstrip("/")) == today_str
+    cur_hour = datetime.now().hour if folder_is_today else None
+
+    for hour in sorted(by_hour.keys()):
+        for fname in by_hour[hour]:
+            file_path = os.path.join(date_dir, fname)
+            try:
+                st = os.stat(file_path)
+            except OSError:
+                continue
+            updates = {}
+            sc = _read_segment_meta(file_path)
+            asu = sc.get("actual_start_unix")
+            ass = sc.get("actual_start_sec_in_day")
+            if asu is not None:
+                updates["actual_start_unix"] = asu
+            if ass is not None:
+                updates["actual_start_sec_in_day"] = ass
+            age = now_ts - st.st_mtime
+            if age > 5.0:
+                duration = _get_segment_duration_cached(file_path)
+                if duration is not None:
+                    updates["duration_sec"] = duration
+            elif asu is not None:
+                # Live head — duration is mtime − start, no ffprobe needed.
+                updates["duration_sec"] = max(0.0, st.st_mtime - asu)
+            if updates:
+                _update_hour_part(date_dir, hour, fname, **updates)
+
+    # ended_reason transitions for previous hours' live entries.
+    if cur_hour is not None:
+        sorted_hours = sorted(by_hour.keys())
+        max_hour_on_disk = sorted_hours[-1]
+        for hour in sorted_hours:
+            if hour >= cur_hour:
+                continue
+            data = _read_hour_meta(date_dir, hour)
+            parts = data.get("parts", [])
+            if not parts:
+                continue
+            mutated = False
+            for p in parts:
+                if p.get("ended_reason") != "live":
+                    continue
+                fname = p.get("file")
+                if not fname:
+                    continue
+                file_path = os.path.join(date_dir, fname)
+                try:
+                    age = now_ts - os.path.getmtime(file_path)
+                except OSError:
+                    continue
+                if age > 30:
+                    p["ended_reason"] = "rollover" if max_hour_on_disk > hour else "stopped"
+                    mutated = True
+            if mutated:
+                _write_hour_meta(date_dir, hour, data)
+
+
 def _actual_start_stamper_loop():
     while True:
         try:
@@ -2356,6 +2690,7 @@ def _actual_start_stamper_loop():
                 for fname in entries:
                     if SEGMENT_RE.match(fname):
                         _stamp_actual_start_for_file(os.path.join(date_dir, fname))
+                _maintain_hour_meta_for_folder(date_dir)
         except Exception as e:
             logger.debug(f"[STAMP] loop error: {e}")
         time.sleep(0.5)
@@ -2425,24 +2760,32 @@ def api_recording_slots():
     now_sec_in_day = now.hour * 3600 + now.minute * 60 + now.second
 
     # Build (actual_start_sec, eff_end) per file. Strategy:
-    #   eff_end       = mtime (capped at next clock-hour; -segment_atclocktime
-    #                   guarantees a cut at the boundary)
-    #   actual_start  = eff_end - ffprobe_duration  (NOT filename!)
-    # Back-computing from duration catches files whose first frame arrived
-    # late (restart / probe latency). The filename-derived value is kept as
-    # filename_start_sec for clamping — a file can't legitimately have started
-    # BEFORE the minute its filename advertises.
+    #   1. Prefer HH00.hour.json: actual_start_sec_in_day + duration_sec are
+    #      maintained by the stamper for every part file. This is the
+    #      authoritative source for hour-bucketed recordings (HH00.mp4 +
+    #      HH00_p<N>.mp4 parts).
+    #   2. Fall back to legacy per-file inference: eff_end = mtime, actual_start
+    #      = eff_end − ffprobe_duration. Used when hour.json hasn't been
+    #      written yet, or for older recordings predating this convention.
     file_intervals = []
+    hour_meta_by_hour = {}
     for f in all_segment_files:
         m = SEGMENT_RE.match(f)
         if not m:
             continue
         try:
-            t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
+            hhmm = m.group(1)
+            hour = int(hhmm[:2])
+            minute = int(hhmm[2:])
         except ValueError:
             continue
-        filename_start_sec = t.hour * 3600 + t.minute * 60 + t.second
-        next_hour = ((filename_start_sec // 3600) + 1) * 3600
+        filename_start_sec = hour * 3600 + minute * 60
+        next_hour = (hour + 1) * 3600
+
+        if hour not in hour_meta_by_hour:
+            hm = _read_hour_meta(date_folder, hour)
+            hour_meta_by_hour[hour] = {p.get("file"): p for p in hm.get("parts", [])}
+        meta_entry = hour_meta_by_hour[hour].get(f) or {}
 
         file_path = os.path.join(date_folder, f)
         try:
@@ -2456,49 +2799,63 @@ def api_recording_slots():
 
         eff_end = max(filename_start_sec, min(mtime_sec, next_hour))
 
-        actual_start = _get_segment_actual_start_sec(
-            file_path, filename_start_sec, eff_end
-        )
+        if isinstance(meta_entry.get("actual_start_sec_in_day"), (int, float)):
+            actual_start = max(filename_start_sec,
+                               min(int(meta_entry["actual_start_sec_in_day"]), eff_end))
+            dur = meta_entry.get("duration_sec")
+            if isinstance(dur, (int, float)) and dur > 0:
+                meta_end = min(actual_start + int(dur), next_hour)
+                # For a crashed/rollover/stopped part, the duration is final —
+                # clamp eff_end to it so a stale (newer) mtime doesn't pad the
+                # interval and hide the gap that follows. For a live part the
+                # opposite is true: the file is still growing and the meta's
+                # duration may lag mtime, so prefer the larger value.
+                if meta_entry.get("ended_reason") == "live":
+                    eff_end = max(eff_end, meta_end)
+                else:
+                    eff_end = min(eff_end, meta_end)
+        else:
+            actual_start = _get_segment_actual_start_sec(
+                file_path, filename_start_sec, eff_end
+            )
 
-        file_intervals.append((actual_start, eff_end, filename_start_sec))
+        # Part rank: a live head HH00.mp4 has no _pN suffix → rank (1, 0) so
+        # it sorts AFTER all part files (rank (0, N)) within the same hour.
+        # Crucial for the live-extension block below, which assumes [-1] is
+        # the currently-recording file.
+        part_n = m.group(2)
+        part_rank = (0, int(part_n)) if part_n is not None else (1, 0)
+        file_intervals.append((actual_start, eff_end, filename_start_sec, part_rank, f))
 
     if not file_intervals:
         return jsonify([])
 
-    # Sort by filename_start (intrinsic, deterministic) so the "live" file is
-    # the last one — matches the original on-disk ordering by clock-hour.
-    file_intervals.sort(key=lambda x: x[2])
+    # Sort by (clock-hour, part_rank) so the live HH00.mp4 head is always
+    # the LAST entry within its hour. The live-extension block below relies
+    # on file_intervals[-1] being the currently-recording file — without
+    # this, lex-order puts "1300.mp4" before "1300_p1.mp4" and the older
+    # part gets stretched to "now", hiding the crash gap from the playbar.
+    file_intervals.sort(key=lambda x: (x[2], x[3]))
 
-    # Identify the live file (latest file on today, mtime within threshold).
-    # Only the truly-live file's end is extended to "now" — a file whose
-    # recording stopped earlier today should end at its real mtime.
     live_filename_start = None
     if is_today:
         latest_filename_start = file_intervals[-1][2]
-        for f in all_segment_files:
-            m = SEGMENT_RE.match(f)
-            if not m:
-                continue
-            try:
-                t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
-            except ValueError:
-                continue
-            s = t.hour * 3600 + t.minute * 60 + t.second
-            if s == latest_filename_start:
-                if _is_file_live(os.path.join(date_folder, f)):
-                    live_filename_start = s
-                break
+        # The last entry is the live head by virtue of the part_rank sort
+        # above; just confirm it actually exists on disk and is fresh.
+        last_name = file_intervals[-1][4]
+        if _is_file_live(os.path.join(date_folder, last_name)):
+            live_filename_start = latest_filename_start
 
         if live_filename_start is not None:
-            last_actual_start, last_end, last_filename_start = file_intervals[-1]
+            last_actual_start, last_end, last_filename_start, last_rank, last_name = file_intervals[-1]
             live_end = min(now_sec_in_day, ((last_filename_start // HOUR_SECS) + 1) * HOUR_SECS)
             if live_end > last_end:
-                file_intervals[-1] = (last_actual_start, live_end, last_filename_start)
+                file_intervals[-1] = (last_actual_start, live_end, last_filename_start, last_rank, last_name)
 
     # Group by clock-hour. Filename_start determines the bucket (intrinsic to
     # the file); actual_start drives the interval reported within that bucket.
     hour_groups = defaultdict(list)
-    for actual_start, eff_end, filename_start_sec in file_intervals:
+    for actual_start, eff_end, filename_start_sec, _rank, _name in file_intervals:
         hour_groups[filename_start_sec // HOUR_SECS].append((actual_start, eff_end))
 
     # Anything ≥1s is reported as a real interruption.
@@ -2675,6 +3032,166 @@ def start_live_hls(source_file, user_folder, user_session_id):
     return output_m3u8
 
 
+def start_live_h264_transcode(source_live_m3u8, user_folder, user_session_id,
+                              source_folder_name):
+    """On-demand H.264 HLS transcoder for the live tail of an MPEG-2 source.
+
+    Reads the recording's live/live.m3u8 (which contains MPEG-2 video bytes
+    that browsers can't decode) and writes a per-session H.264 HLS playlist
+    under user_data/<session_id>/live_h264_<source>/. Idempotent: if a process
+    is already running for this (session, source) pair and is healthy, the
+    existing playlist path is returned.
+
+    The reaper thread (see _live_h264_reaper) kills sessions whose last_seen
+    is older than LIVE_H264_IDLE_KILL_SEC, so tabs the user closed don't leak
+    a transcoder."""
+    key = (user_session_id, source_folder_name)
+    now = time.time()
+
+    with _live_h264_lock:
+        existing = _live_h264_sessions.get(key)
+        if existing:
+            proc = existing["proc"]
+            m3u8 = existing["m3u8"]
+            if proc.poll() is None and m3u8.exists():
+                existing["last_seen"] = now
+                return m3u8
+            # Stale — clean up and respawn.
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            _live_h264_sessions.pop(key, None)
+
+    safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', source_folder_name)
+    out_dir = user_folder / f"live_h264_{safe_name}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output_m3u8 = out_dir / "live.m3u8"
+    seg_pattern = str(out_dir / "seg_%05d.ts")
+    ffmpeg_log = out_dir / "ffmpeg.log"
+
+    # Clear any stale fragments from a previous run that crashed/was killed.
+    for old in out_dir.glob("seg_*.ts"):
+        try: old.unlink()
+        except OSError: pass
+    try: output_m3u8.unlink()
+    except OSError: pass
+
+    if _nvenc_available():
+        v_opts = [
+            "-c:v", "h264_nvenc",
+            "-preset", "p4", "-rc", "cbr", "-b:v", "2M",
+            "-g", "48", "-keyint_min", "48", "-forced-idr", "1",
+        ]
+    else:
+        v_opts = [
+            "-c:v", "libx264",
+            "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23",
+            "-g", "48", "-keyint_min", "48",
+        ]
+
+    ffmpeg_cmd = [
+        "ffmpeg", "-y",
+        "-loglevel", "warning",
+        "-fflags", "+nobuffer+discardcorrupt",
+        "-live_start_index", "-3",
+        "-i", str(source_live_m3u8),
+        "-map", "0:v:0", "-map", "0:a?",
+        *v_opts,
+        "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+        "-f", "hls",
+        "-hls_time", "2",
+        "-hls_list_size", "10",
+        "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
+        "-hls_segment_filename", seg_pattern,
+        str(output_m3u8),
+    ]
+
+    proc = subprocess.Popen(
+        ffmpeg_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=open(str(ffmpeg_log), "w"),
+    )
+
+    with _live_h264_lock:
+        _live_h264_sessions[key] = {
+            "proc": proc,
+            "m3u8": output_m3u8,
+            "out_dir": out_dir,
+            "started_at": now,
+            "last_seen": now,
+        }
+    # Intentionally NOT registered via _register_live_process: that pool is
+    # for tail+ffmpeg pairs killed when the session starts a NEW live HLS
+    # (start_live_hls). Our transcoder needs to persist across /api/recordings
+    # polls — the reaper handles cleanup based on last_seen heartbeat.
+
+    # Wait briefly for the first segment so the player's initial request
+    # actually gets data — otherwise hls.js retries with backoff and the
+    # user sees a 5-10 s delay before playback starts.
+    t0 = time.time()
+    STARTUP_TIMEOUT = 12.0
+    while time.time() - t0 < STARTUP_TIMEOUT:
+        if proc.poll() is not None:
+            logger.error(
+                f"Live H.264 transcoder exited early (code={proc.returncode}); "
+                f"see {ffmpeg_log}"
+            )
+            break
+        if output_m3u8.exists():
+            try:
+                with open(output_m3u8) as pf:
+                    if '#EXTINF:' in pf.read():
+                        break
+            except OSError:
+                pass
+        time.sleep(0.05)
+
+    logger.info(
+        f"Live H.264 transcode ready in {time.time()-t0:.2f}s for {source_folder_name} "
+        f"(session={user_session_id}, nvenc={_nvenc_available()})"
+    )
+    return output_m3u8
+
+
+def _live_h264_reaper():
+    """Daemon: kills live-h264 transcoders that haven't been polled by
+    /api/recordings within LIVE_H264_IDLE_KILL_SEC. Catches tab-close /
+    navigation-away leaks."""
+    while True:
+        time.sleep(30)
+        now = time.time()
+        stale_keys = []
+        with _live_h264_lock:
+            for key, info in list(_live_h264_sessions.items()):
+                proc = info["proc"]
+                if proc.poll() is not None:
+                    stale_keys.append((key, info, "exited"))
+                elif now - info["last_seen"] > LIVE_H264_IDLE_KILL_SEC:
+                    stale_keys.append((key, info, "idle"))
+            for key, _info, _why in stale_keys:
+                _live_h264_sessions.pop(key, None)
+        for key, info, why in stale_keys:
+            sid, source_name = key
+            logger.info(
+                f"[LIVE-H264] Reaping {source_name} session={sid} reason={why}"
+            )
+            proc = info["proc"]
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    try: proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                except Exception:
+                    pass
+            try:
+                shutil.rmtree(info["out_dir"], ignore_errors=True)
+            except Exception:
+                pass
+
+
 def resegment_for_playback(date_folder, filtered_files, user_folder, user_session_id):
     """
     Concat multiple hourly segments into MPEG-TS HLS chunks for the player.
@@ -2848,7 +3365,15 @@ def api_recordings():
             continue
         try:
             t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
-            parsed_files.append((f, None, 3600, t))
+            # Sort key: (clock-time, part-rank). Part rank orders the parts
+            # of one hour deterministically: HH00_p1 < HH00_p2 < ... < HH00
+            # (the live head, no _pN, comes last). This matters because the
+            # live-HLS substitution below replaces sources[-1] expecting it
+            # to be the currently-recording file, and the player auto-advances
+            # source by source in array order.
+            part_n = m.group(2)
+            part_rank = (0, int(part_n)) if part_n is not None else (1, 0)
+            parsed_files.append((f, None, 3600, t, part_rank))
         except ValueError:
             continue
 
@@ -2856,8 +3381,7 @@ def api_recordings():
         logging.info("No parsed_files found")
         return jsonify([])
 
-    # Sort by time
-    parsed_files.sort(key=lambda x: x[3])
+    parsed_files.sort(key=lambda x: (x[3], x[4]))
 
     # Determine time window
     if from_sec is None:
@@ -2888,7 +3412,7 @@ def api_recordings():
         return min(mt_sec, next_hour)
 
     filtered_files = [
-        f for f, _rec, _dur, t in parsed_files
+        f for f, _rec, _dur, t, _rank in parsed_files
         if _t_to_sec(t) < to_sec and _file_end_sec(f, t) > from_sec
     ]
 
@@ -2915,17 +3439,26 @@ def api_recordings():
     # and clicks near the file's tail seek past the end → player hangs.
     # Mirror the content-aware (mtime − duration) logic from /api/recording_slots.
     sources = []
+    recordings_hour_meta = {}
     for fname in filtered_files:
         m = SEGMENT_RE.match(fname)
         if not m:
             continue
         try:
-            t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
+            hhmm = m.group(1)
+            hour = int(hhmm[:2])
+            minute = int(hhmm[2:])
         except ValueError:
             continue
-        filename_start_sec = t.hour * 3600 + t.minute * 60 + t.second
-        next_hour = ((filename_start_sec // 3600) + 1) * 3600
+        filename_start_sec = hour * 3600 + minute * 60
+        next_hour = (hour + 1) * 3600
         full_path = os.path.join(date_folder, fname)
+
+        if hour not in recordings_hour_meta:
+            hm = _read_hour_meta(date_folder, hour)
+            recordings_hour_meta[hour] = {p.get("file"): p for p in hm.get("parts", [])}
+        meta_entry = recordings_hour_meta[hour].get(fname) or {}
+
         try:
             mtime_dt = datetime.fromtimestamp(os.path.getmtime(full_path))
             if mtime_dt.strftime("%Y%m%d") == folder_date:
@@ -2936,7 +3469,15 @@ def api_recordings():
             mtime_sec = next_hour
         we = max(filename_start_sec, min(mtime_sec, next_hour))
 
-        ws = _get_segment_actual_start_sec(full_path, filename_start_sec, we)
+        if isinstance(meta_entry.get("actual_start_sec_in_day"), (int, float)):
+            ws = max(filename_start_sec,
+                     min(int(meta_entry["actual_start_sec_in_day"]), we))
+            dur = meta_entry.get("duration_sec")
+            if isinstance(dur, (int, float)) and dur > 0:
+                meta_end = min(ws + int(dur), next_hour)
+                we = max(we, meta_end)
+        else:
+            ws = _get_segment_actual_start_sec(full_path, filename_start_sec, we)
 
         rel = Path(full_path).relative_to(recording_root).as_posix()
         sources.append({
@@ -2952,11 +3493,33 @@ def api_recordings():
     # the live HLS, which keeps appending data and lets the player follow
     # along without re-loading.
     if has_live_hls and sources:
-        rel = source_live_m3u8.relative_to(recording_root).as_posix()
+        # MPEG-2 sources: browsers can't decode mpeg2video, so the raw
+        # live/live.m3u8 is unplayable. Substitute an on-demand H.264
+        # transcoded HLS per session, reusing the existing per-tab session_id
+        # to keep one transcoder per viewing tab.
+        codec = _get_source_codec_for_path(f"{source_filter}/_")
+        if codec in ('mpeg2video', 'mpeg2') and user_session_id:
+            try:
+                transcoded_m3u8 = start_live_h264_transcode(
+                    source_live_m3u8, user_folder,
+                    user_session_id, source_filter,
+                )
+                rel = transcoded_m3u8.relative_to(Path.cwd()).as_posix()
+                live_url = f"/recordings_rout/{rel}"
+            except Exception as exc:
+                logger.warning(
+                    f"Live H.264 transcode failed for {source_filter}: {exc} — "
+                    f"falling back to direct (likely unplayable) HLS"
+                )
+                rel = source_live_m3u8.relative_to(recording_root).as_posix()
+                live_url = f"/recordings_rout/{rel}"
+        else:
+            rel = source_live_m3u8.relative_to(recording_root).as_posix()
+            live_url = f"/recordings_rout/{rel}"
         sources[-1] = {
             "wallStart": sources[-1]["wallStart"],
             "wallEnd": None,
-            "url": f"/recordings_rout/{rel}",
+            "url": live_url,
             "type": "application/x-mpegURL",
             "isLive": True,
         }
@@ -3019,14 +3582,16 @@ def api_download_video():
         try:
             t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
             start_sec = t.hour * 3600 + t.minute * 60 + t.second
-            parsed_files.append((f, None, 3600, t, start_sec))
+            part_n = m.group(2)
+            part_rank = (0, int(part_n)) if part_n is not None else (1, 0)
+            parsed_files.append((f, None, 3600, t, start_sec, part_rank))
         except ValueError:
             continue
 
     if not parsed_files:
         return jsonify({"error": "No valid segment files found"}), 404
 
-    parsed_files.sort(key=lambda x: x[4])  # Sort by start_sec (cumulative seconds from day start)
+    parsed_files.sort(key=lambda x: (x[4], x[5]))  # by start_sec, then part rank
 
     if from_sec is None:
         from_sec = 0
@@ -3041,7 +3606,7 @@ def api_download_video():
     total_duration = 0
     user_folder_path = Path(get_user_session_folder(user_session_id))
 
-    for f, _, dur, t, file_start_sec in parsed_files:
+    for f, _, dur, t, file_start_sec, _rank in parsed_files:
         file_end_sec = file_start_sec + dur
 
         # Skip segments entirely before the requested range
@@ -3283,6 +3848,8 @@ if __name__ == "__main__":
     start_actual_start_stamper()
 
     threading.Thread(target=_faststart_worker, daemon=True, name="faststart-worker").start()
+
+    threading.Thread(target=_live_h264_reaper, daemon=True, name="live-h264-reaper").start()
 
     logger.info(" Starting Flask app on http://0.0.0.0:5000")
     try:

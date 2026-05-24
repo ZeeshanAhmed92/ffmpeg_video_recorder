@@ -37,6 +37,18 @@ BACKOFF_CAP         = 120     # never wait more than 2 min
 MAX_RESTARTS        = 8       # give up after this many consecutive failures
 HEALTHY_RUN_SEC     = 300     # 5 min of uptime resets the failure counter
 
+# UDP sources retry forever at a fixed cadence: a UDP multicast that hasn't
+# come online yet (encoder not booted) typically appears with no warning, so
+# exponential backoff would burn through MAX_RESTARTS in ~6 min and then sit
+# silent for the rest of the slot. YouTube and HTTP/RTSP keep the exponential
+# path — only UDP gets retry-forever, to avoid IP bans on remote services.
+UDP_RETRY_INTERVAL_SEC = 60
+
+
+def _is_udp_source(schedule_data: dict) -> bool:
+    url = (schedule_data.get("url") or "").strip().lower()
+    return url.startswith("udp://")
+
 # Mtime-stall watchdog: a UDP source going dark no longer kills ffmpeg via
 # -timeout (we dropped that flag), so the supervisor watches the live HLS
 # folder's segment mtimes as a liveness signal. HLS writes a new .ts every
@@ -87,10 +99,14 @@ _restart_state: dict = {}
 _max_restarts_warned: set = set()
 
 
-def _record_crash(source_id: str) -> tuple[int, float]:
+def _record_crash(source_id: str, is_udp: bool = False) -> tuple[int, float]:
     """
     Register a crash, apply backoff, return (attempt_number, next_retry_at).
     Also checks whether the process ran long enough to reset the counter.
+
+    UDP sources use a fixed UDP_RETRY_INTERVAL_SEC and never enter the
+    "gave up" state — they retry every minute as long as the schedule slot
+    is still active.
     """
     now = time.time()
     state = _restart_state.get(source_id, {"count": 0, "next_retry_at": 0, "started_at": now})
@@ -102,19 +118,29 @@ def _record_crash(source_id: str) -> tuple[int, float]:
         state["count"] = 0
 
     attempt        = state["count"]
-    delay          = _backoff_delay(attempt)
+    if is_udp:
+        delay = UDP_RETRY_INTERVAL_SEC
+    else:
+        delay = _backoff_delay(attempt)
     next_retry_at  = now + delay
     state["count"] += 1
     state["next_retry_at"] = next_retry_at
-    if state["count"] >= MAX_RESTARTS:
+    if not is_udp and state["count"] >= MAX_RESTARTS:
         state["gave_up_at"] = now
     _restart_state[source_id] = state
 
-    logger.warning(
-        "[SUPERVISOR] %s crash #%d — retry in %.0fs (next attempt at %s)",
-        source_id, state["count"], delay,
-        datetime.fromtimestamp(next_retry_at).strftime("%H:%M:%S"),
-    )
+    if is_udp:
+        logger.info(
+            "[SUPERVISOR] %s UDP retry #%d in %.0fs (next attempt at %s) — keeping watch until slot ends",
+            source_id, state["count"], delay,
+            datetime.fromtimestamp(next_retry_at).strftime("%H:%M:%S"),
+        )
+    else:
+        logger.warning(
+            "[SUPERVISOR] %s crash #%d — retry in %.0fs (next attempt at %s)",
+            source_id, state["count"], delay,
+            datetime.fromtimestamp(next_retry_at).strftime("%H:%M:%S"),
+        )
     return state["count"], next_retry_at
 
 
@@ -199,11 +225,14 @@ def _gap_checker(active_recordings, recording_schedules, recording_lock,
                 if source_id in currently_active:
                     continue  # already running — fine
 
+                is_udp = _is_udp_source(sched_data)
+
                 state      = _restart_state.get(source_id, {})
                 attempt    = state.get("count", 0)
                 retry_at   = state.get("next_retry_at", 0)
 
-                if attempt >= MAX_RESTARTS:
+                # UDP retries forever — skip the MAX_RESTARTS gave-up branch.
+                if not is_udp and attempt >= MAX_RESTARTS:
                     # Reset if gave_up_at is from a previous slot (>= 1 hour ago),
                     # so the source gets fresh attempts in each new schedule window.
                     gave_up_at = state.get("gave_up_at", 0)
@@ -247,7 +276,7 @@ def _gap_checker(active_recordings, recording_schedules, recording_lock,
                 except Exception as exc:
                     logger.error("[GAP-CHECK] Restart failed for %s: %s", source_id, exc)
                     update_status_fn(source_id, "error", f"Gap-restart failed: {exc}")
-                    _record_crash(source_id)
+                    _record_crash(source_id, is_udp=is_udp)
                     continue
                 # start_recording returns True if the source is recording (or
                 # a concurrent start is in flight). False means a real failure
@@ -256,12 +285,18 @@ def _gap_checker(active_recordings, recording_schedules, recording_lock,
                 if started:
                     _mark_started(source_id)
                 else:
-                    logger.warning(
-                        "[GAP-CHECK] %s start_recording reported failure — "
-                        "backoff applies",
-                        source_id,
-                    )
-                    _record_crash(source_id)
+                    if is_udp:
+                        logger.info(
+                            "[GAP-CHECK] %s UDP start failed — will retry in %ds",
+                            source_id, UDP_RETRY_INTERVAL_SEC,
+                        )
+                    else:
+                        logger.warning(
+                            "[GAP-CHECK] %s start_recording reported failure — "
+                            "backoff applies",
+                            source_id,
+                        )
+                    _record_crash(source_id, is_udp=is_udp)
 
             except Exception as exc:
                 logger.error("[GAP-CHECK] Unexpected error for %s: %s", source_id, exc)
@@ -348,9 +383,16 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
                 continue
 
             # ── Unexpected crash ─────────────────────────────────────────────
-            attempt, next_retry_at = _record_crash(source_id)
+            sched_entry = recording_schedules.get(source_id)
+            schedule_data_for_check = sched_entry[0] if sched_entry else {}
+            is_udp = _is_udp_source(schedule_data_for_check)
 
-            if attempt > MAX_RESTARTS:
+            attempt, next_retry_at = _record_crash(source_id, is_udp=is_udp)
+
+            # UDP sources skip the MAX_RESTARTS gave-up branch — they retry
+            # forever until the slot ends. Slot-end check inside _delayed_restart
+            # is what terminates the loop.
+            if not is_udp and attempt > MAX_RESTARTS:
                 logger.error("[SUPERVISOR] %s exceeded MAX_RESTARTS — not restarting", source_id)
                 update_status_fn(
                     source_id, "error",
@@ -359,7 +401,6 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
                 )
                 continue
 
-            sched_entry = recording_schedules.get(source_id)
             if not sched_entry:
                 logger.warning("[SUPERVISOR] %s crashed but no schedule data — cannot restart", source_id)
                 update_status_fn(source_id, "error", f"Crashed (code {exit_code}), no restart data", pid=0)
@@ -411,19 +452,25 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
                 except Exception as exc:
                     logger.error("[SUPERVISOR] Restart failed for %s: %s", sid, exc)
                     update_status_fn(sid, "error", f"Restart failed: {exc}", pid=0)
-                    _record_crash(sid)
+                    _record_crash(sid, is_udp=_is_udp_source(sdata))
                     return
                 # start_recording returns True iff the source is recording (or
                 # a concurrent start is in flight). False = honest failure.
                 if started:
                     _mark_started(sid)
                 else:
-                    logger.warning(
-                        "[SUPERVISOR] %s start_recording reported failure — "
-                        "backoff applies",
-                        sid,
-                    )
-                    _record_crash(sid)
+                    if _is_udp_source(sdata):
+                        logger.info(
+                            "[SUPERVISOR] %s UDP start failed — retry in %ds",
+                            sid, UDP_RETRY_INTERVAL_SEC,
+                        )
+                    else:
+                        logger.warning(
+                            "[SUPERVISOR] %s start_recording reported failure — "
+                            "backoff applies",
+                            sid,
+                        )
+                    _record_crash(sid, is_udp=_is_udp_source(sdata))
 
             threading.Thread(
                 target=_delayed_restart,

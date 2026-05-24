@@ -199,7 +199,15 @@
       "Bash(python3 -)",
       "Bash(sqlite3 /home/securetv/Projects/ffmpeg_video_recorder/app_database.db \"SELECT id, name, url, record_folder_name FROM input_sources WHERE name LIKE '%ABP%' OR record_folder_name LIKE '%ABP%' OR name LIKE '%abp%';\")",
       "Bash(sqlite3 /home/securetv/Projects/ffmpeg_video_recorder/app_database.db \"SELECT id, name, url, record_folder_name, codec FROM input_sources WHERE name LIKE '%ABP%' OR record_folder_name LIKE '%ABP%';\")",
-      "Bash(python3 -c \"import sqlite3; c=sqlite3.connect\\('/home/securetv/Projects/ffmpeg_video_recorder/app_database.db'\\); print\\(c.execute\\('SELECT id, name, url, record_folder_name, codec FROM input_sources WHERE name LIKE \\\\\"%ABP%\\\\\" OR record_folder_name LIKE \\\\\"%ABP%\\\\\"'\\).fetchall\\(\\)\\)\")"
+      "Bash(python3 -c \"import sqlite3; c=sqlite3.connect\\('/home/securetv/Projects/ffmpeg_video_recorder/app_database.db'\\); print\\(c.execute\\('SELECT id, name, url, record_folder_name, codec FROM input_sources WHERE name LIKE \\\\\"%ABP%\\\\\" OR record_folder_name LIKE \\\\\"%ABP%\\\\\"'\\).fetchall\\(\\)\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('ffmpeg_supervisor.py'\\).read\\(\\)\\); print\\('OK'\\)\")",
+      "Bash(python3 -m pip list)",
+      "Bash(pyenv versions *)",
+      "Bash(pyenv which *)",
+      "Bash(pyenv shell *)",
+      "Read(//home/aorus/.pyenv/versions/**)",
+      "Bash(/home/aorus/.pyenv/versions/recorder/bin/python -c \"import flask; print\\(flask.__version__\\)\")",
+      "Bash(/home/aorus/.pyenv/versions/recorder/bin/python -c ' *)"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings",
