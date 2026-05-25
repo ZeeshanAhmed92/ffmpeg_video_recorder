@@ -307,6 +307,25 @@ def is_youtube_url(url):
         return False
 
 
+# Channel-shape URLs: handle (@name), channel/UCxxx, c/Name, user/Name —
+# optionally suffixed with /live or /streams. These don't point at a fixed
+# video ID, so the live broadcast they refer to can rotate; we must re-resolve
+# them to a concrete watch URL on every yt-dlp spawn.
+_YT_CHANNEL_PATH_RE = re.compile(
+    r"^/(?:@[^/]+|channel/UC[^/]+|c/[^/]+|user/[^/]+)(?:/.*)?$"
+)
+
+def is_youtube_channel_url(url):
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        if (parsed.hostname or "").lower() not in _YOUTUBE_HOSTS:
+            return False
+        return bool(_YT_CHANNEL_PATH_RE.match(parsed.path or ""))
+    except Exception:
+        return False
+
+
 def get_ytdlp_cookie_opts():
     browser = (get_setting("ytdlp_cookies_from_browser") or "").strip()
     cookiefile = (get_setting("ytdlp_cookies_file") or "").strip()
@@ -404,6 +423,116 @@ def resolve_youtube_url(watch_url):
             logger.warning(f"yt-dlp '{label}' client failed: {e}")
 
     logger.error(f"yt-dlp exhausted all clients for {watch_url}: {last_err}")
+    return None
+
+
+def resolve_channel_to_live_watch_url(channel_url):
+    """Resolve a YouTube channel URL (@handle, /channel/UCxxx, /c/Name, /user/Name)
+    to the current live broadcast's watch?v=<id> URL.
+
+    Strategy: try <base>/live first (cheap, works for most channels), then fall
+    back to <base>/streams with extract_flat=True and pick the first entry whose
+    live_status indicates it's currently live. Returns None if no live broadcast
+    can be found — the supervisor's crash-backoff handles repeated failures.
+    """
+    try:
+        import yt_dlp
+    except ImportError:
+        logger.error("yt-dlp is not installed — cannot resolve channel URL")
+        return None
+
+    from urllib.parse import urlparse, urlunparse
+
+    parsed = urlparse(channel_url)
+    path = (parsed.path or "").rstrip("/")
+    for suffix in ("/live", "/streams", "/featured", "/videos"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+            break
+    base = urlunparse((parsed.scheme or "https", parsed.netloc, path, "", "", ""))
+
+    cookie_opts = get_ytdlp_cookie_opts()
+
+    # Attempt A: <base>/live — yt-dlp follows the redirect to the active
+    # broadcast video for channels that expose it.
+    live_url = base + "/live"
+    try:
+        opts = {
+            "quiet": True, "no_warnings": True, "skip_download": True,
+            "noplaylist": True, **cookie_opts,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(live_url, download=False) or {}
+        vid_id = info.get("id")
+        live_status = info.get("live_status")
+        is_live = info.get("is_live") or live_status == "is_live"
+        if vid_id and is_live:
+            return f"https://www.youtube.com/watch?v={vid_id}"
+        if vid_id and live_status in ("is_upcoming", "post_live"):
+            logger.info(f"Channel {channel_url}: /live is {live_status}, not started")
+    except Exception as e:
+        logger.info(f"Channel {channel_url}: /live probe failed ({e}); trying /streams")
+
+    # Attempt B: <base>/streams with extract_flat — enumerate the streams tab
+    # and pick the first entry that's actually live.
+    streams_url = base + "/streams"
+    try:
+        opts = {
+            "quiet": True, "no_warnings": True, "skip_download": True,
+            "extract_flat": True, **cookie_opts,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(streams_url, download=False) or {}
+        entries = info.get("entries") or []
+        for entry in entries:
+            if not entry:
+                continue
+            live_status = entry.get("live_status")
+            if live_status == "is_live" or entry.get("is_live"):
+                vid_id = entry.get("id")
+                if vid_id:
+                    return f"https://www.youtube.com/watch?v={vid_id}"
+    except Exception as e:
+        logger.info(f"Channel {channel_url}: /streams probe failed ({e}); trying /featured")
+
+    # Attempt C: <base>/featured — channels like AajTakHD don't expose /live
+    # or /streams, but pin their live broadcast inside a playlist on the home
+    # tab. Walk the featured tab's playlist entries and peek the first few
+    # items of each playlist for a live video.
+    featured_url = base + "/featured"
+    try:
+        opts = {
+            "quiet": True, "no_warnings": True, "skip_download": True,
+            "extract_flat": True, **cookie_opts,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(featured_url, download=False) or {}
+        for entry in (info.get("entries") or []):
+            if not entry:
+                continue
+            entry_url = entry.get("url") or ""
+            if "/playlist?list=" not in entry_url:
+                continue
+            try:
+                pl_opts = {
+                    "quiet": True, "no_warnings": True, "skip_download": True,
+                    "extract_flat": True, "playlist_items": "1:5", **cookie_opts,
+                }
+                with yt_dlp.YoutubeDL(pl_opts) as ydl2:
+                    pl_info = ydl2.extract_info(entry_url, download=False) or {}
+                for item in (pl_info.get("entries") or []):
+                    if not item:
+                        continue
+                    if item.get("live_status") == "is_live" or item.get("is_live"):
+                        vid_id = item.get("id")
+                        if vid_id:
+                            return f"https://www.youtube.com/watch?v={vid_id}"
+            except Exception as e:
+                logger.debug(f"Channel {channel_url}: playlist {entry_url} probe failed: {e}")
+                continue
+    except Exception as e:
+        logger.warning(f"Channel {channel_url}: /featured probe failed: {e}")
+
     return None
 
 
@@ -615,7 +744,21 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
     # m3u8 — error=End of file, output stalled, watchdog kill loop).
     yt_cmd = None
     if is_youtube_url(source_url):
-        logger.info(f"YouTube source detected — using yt-dlp pipe for {source_url}")
+        # For channel-shape URLs (@handle, /channel/UCxxx, /c/Name, /user/Name)
+        # the live broadcast video can rotate between sessions — resolve to the
+        # current live watch URL before handing off to yt-dlp. If resolution
+        # fails we return False so the supervisor's exponential backoff kicks
+        # in (the channel may just be briefly offline between broadcasts).
+        if is_youtube_channel_url(source_url):
+            resolved = resolve_channel_to_live_watch_url(source_url)
+            if not resolved:
+                logger.error(f"No live broadcast found for channel {source_url}; aborting start")
+                return False
+            logger.info(f"Channel {source_url} → live broadcast {resolved}")
+            effective_url = resolved
+        else:
+            effective_url = source_url
+        logger.info(f"YouTube source detected — using yt-dlp pipe for {effective_url}")
         # Cookie-authenticated extraction with n-challenge solving via node.
         # This gives a Premium-account-equivalent CDN playlist (no DAI / ad
         # insertions / discontinuity markers from server-side ads). Without
@@ -645,7 +788,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             "--fragment-retries", "infinite",
             "--retry-sleep", "1",
             "-o", "-",
-            source_url,
+            effective_url,
         ]
         browser = (get_setting("ytdlp_cookies_from_browser") or "").strip()
         cookiefile = (get_setting("ytdlp_cookies_file") or "").strip()
