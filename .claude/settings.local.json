@@ -219,7 +219,8 @@
       "Bash(timeout 90 python3 test_channel_resolve.py)",
       "Bash(timeout 60 python3 test_channel_resolve.py \"https://www.youtube.com/@FRANCE24/live\")",
       "Bash(timeout 60 python3 -c ' *)",
-      "Bash(timeout 120 python3 /tmp/test_channel_resolve.py https://www.youtube.com/@AajTakHD/live https://www.youtube.com/@FRANCE24/live https://www.youtube.com/@NDTV)"
+      "Bash(timeout 120 python3 /tmp/test_channel_resolve.py https://www.youtube.com/@AajTakHD/live https://www.youtube.com/@FRANCE24/live https://www.youtube.com/@NDTV)",
+      "Bash(sqlite3 /home/securetv/Projects/ffmpeg_video_recorder/app_database.db \"SELECT i.id, i.name, i.url, i.record_folder_name, s.status, s.status_msg FROM input_sources i LEFT JOIN schedules s ON s.source_id = i.id WHERE i.name LIKE '%Mobil%';\")"
     ],
     "additionalDirectories": [
       "/tmp/ffdash_recordings",

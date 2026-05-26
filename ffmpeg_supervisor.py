@@ -42,7 +42,9 @@ HEALTHY_RUN_SEC     = 300     # 5 min of uptime resets the failure counter
 # exponential backoff would burn through MAX_RESTARTS in ~6 min and then sit
 # silent for the rest of the slot. YouTube and HTTP/RTSP keep the exponential
 # path — only UDP gets retry-forever, to avoid IP bans on remote services.
-UDP_RETRY_INTERVAL_SEC = 60
+# 5 s matches the gap-checker poll interval so a recovered stream is caught
+# within one poll cycle instead of waiting the full 60 s.
+UDP_RETRY_INTERVAL_SEC = 5
 
 
 def _is_udp_source(schedule_data: dict) -> bool:

@@ -806,25 +806,38 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         mp4_audio_flags = ["-c:a", "copy"]
     else:
         ingest_url = source_url
-        # Codec lookup order: caller-provided → DB cache → live ffprobe.
-        # The supervisor/gap-checker restart paths don't pass cached_codec, so
-        # we fall back to the DB row (populated on first probe) to avoid paying
-        # 15 s of ffprobe latency on every crash restart.
-        codec = cached_codec if (cached_codec and cached_codec not in ('NA', 'none', '')) else None
-        if codec:
-            logger.info(f"Using caller-provided codec '{codec}' for {source_url}")
+        is_udp = source_url.lower().startswith("udp://")
+        if is_udp:
+            # UDP multicast: ffprobe blocks until the multicast group is joined
+            # and data arrives, which reliably hits the 15 s timeout on every
+            # start attempt (including supervisor restarts). Skip both probes —
+            # ffmpeg with -c copy doesn't need the codec name upfront.
+            # Force audio_codec = 'mp3' so mp4_audio_flags always transcodes to
+            # AAC — UDP MPEG-TS streams frequently carry MP3 with 0-channel /
+            # no-sample-rate metadata that makes the segment muxer fail on copy.
+            codec = None
+            audio_codec = 'mp3'
+            logger.info(f"UDP source — skipping ffprobe, forcing AAC audio transcode")
         else:
-            row = query_db("SELECT codec FROM input_sources WHERE id=?", [source_id], one=True)
-            db_codec = row["codec"] if row else None
-            if db_codec and db_codec not in ('NA', 'none', ''):
-                codec = db_codec
-                logger.info(f"Using DB-cached codec '{codec}' for {source_url}")
-        if not codec:
-            codec = detect_stream_codec(source_url)
+            # Codec lookup order: caller-provided → DB cache → live ffprobe.
+            # The supervisor/gap-checker restart paths don't pass cached_codec, so
+            # we fall back to the DB row (populated on first probe) to avoid paying
+            # 15 s of ffprobe latency on every crash restart.
+            codec = cached_codec if (cached_codec and cached_codec not in ('NA', 'none', '')) else None
             if codec:
-                execute_db("UPDATE input_sources SET codec=? WHERE id=?", [codec, source_id])
+                logger.info(f"Using caller-provided codec '{codec}' for {source_url}")
+            else:
+                row = query_db("SELECT codec FROM input_sources WHERE id=?", [source_id], one=True)
+                db_codec = row["codec"] if row else None
+                if db_codec and db_codec not in ('NA', 'none', ''):
+                    codec = db_codec
+                    logger.info(f"Using DB-cached codec '{codec}' for {source_url}")
+            if not codec:
+                codec = detect_stream_codec(source_url)
+                if codec:
+                    execute_db("UPDATE input_sources SET codec=? WHERE id=?", [codec, source_id])
+            audio_codec = detect_audio_codec(source_url)
         aspect_bsf = get_aspect_ratio_bsf(codec)
-        audio_codec = detect_audio_codec(source_url)
         # mp3 in MPEG-TS often lacks sample-rate/channel info in the container
         # headers; the segment muxer fails with "sample rate not set" when trying
         # to write the MP4 moov header. Transcode to AAC to avoid this.
@@ -832,6 +845,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
 
     #cpu recording command
     is_youtube_source = yt_cmd is not None
+    is_udp_source = source_url.lower().startswith("udp://")
     # For pipe ingestion, ffmpeg doesn't talk to the network at all — yt-dlp
     # does. Only minimal probe flags needed; no reconnect, no rw_timeout.
     if is_youtube_source:
@@ -842,10 +856,9 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         ]
     else:
         input_flags = get_input_flags_for_url(ingest_url)
-    # For YouTube, route ffmpeg stderr into a per-source log file. yt-dlp's
-    # stderr lands in the same file (sharing the fd) so all the relevant
-    # diagnostics for a YouTube source are in one place.
-    diag_flags = ["-loglevel", "info", "-nostats"] if is_youtube_source else []
+    # For YouTube and UDP, route ffmpeg stderr into a per-source log file so
+    # crash/stall diagnostics are easy to inspect.
+    diag_flags = ["-loglevel", "info", "-nostats"] if (is_youtube_source or is_udp_source) else []
     cmd = [
         "ffmpeg",
         "-nostdin",
@@ -959,7 +972,8 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
                  f"(s, folder={source_folder})")
 
     # YouTube → both yt-dlp and ffmpeg stderr append to Logs/ffmpeg_yt_<src>.log
-    # so all diagnostics for a YouTube source live in one place.
+    # UDP    → ffmpeg stderr appends to Logs/ffmpeg_udp_<src>.log
+    # Both give per-source diagnostic files for crash/stall/restart analysis.
     stderr_sink = subprocess.DEVNULL
     stderr_fh = None
     if is_youtube_source:
@@ -974,6 +988,19 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             stderr_sink = stderr_fh
         except OSError as e:
             logger.warning(f"Could not open YouTube ffmpeg log {yt_log_path}: {e}")
+            stderr_sink = subprocess.DEVNULL
+    elif is_udp_source:
+        udp_log_path = os.path.join(log_dir, f"ffmpeg_udp_{record_folder_name}.log")
+        try:
+            stderr_fh = open(udp_log_path, "a", buffering=1)
+            stderr_fh.write(
+                f"\n=== start {datetime.now().isoformat()} "
+                f"url={source_url} ===\n"
+            )
+            stderr_fh.flush()
+            stderr_sink = stderr_fh
+        except OSError as e:
+            logger.warning(f"Could not open UDP ffmpeg log {udp_log_path}: {e}")
             stderr_sink = subprocess.DEVNULL
 
     # Spawn yt-dlp sidecar first if this is a YouTube source; its stdout
@@ -1600,6 +1627,8 @@ def index():
 @app.route("/api/sources", methods=["GET", "POST", "DELETE"])
 def api_sources():
     if request.method == "GET":
+        with recording_lock:
+            live_running_ids = set(active_recordings.keys())
         sources = query_db("SELECT * FROM input_sources ORDER BY id")
         for source in sources:
             active_schedules = query_db(
@@ -1612,6 +1641,10 @@ def api_sources():
             else:
                 source['current_status'] = 'Not Scheduled'
                 source['status_msg'] = ''
+            # Override with live in-memory state — DB can show 'restarting'
+            # while the process is already up, causing a false count mismatch.
+            if source['id'] in live_running_ids:
+                source['current_status'] = 'running'
         return jsonify(sources)
 
     if request.method == "POST":
@@ -2877,6 +2910,22 @@ def start_actual_start_stamper():
     logger.info("[STAMP] actual-start stamper thread started")
 
 
+def _gap_reason_label(ended_reason: str) -> str:
+    """Human-readable reason why a recording gap occurred, derived from the
+    ended_reason field stored in the hour.json part metadata."""
+    if ended_reason == "crash":
+        return "Stream interrupted (crash / stall restart)"
+    if ended_reason == "live":
+        # File was still "live" when the gap started — the app process died
+        # without a clean shutdown (power cut, OOM kill, force-restart).
+        return "App restarted or shut down unexpectedly"
+    if ended_reason == "stopped":
+        return "Recording was stopped"
+    if ended_reason == "rollover":
+        return "Hour boundary"
+    return "Unknown"
+
+
 @app.route("/api/recording_slots", methods=["GET"])
 def api_recording_slots():
     """One slot per clock-hour. Restart-within-hour files collapse into the
@@ -2993,7 +3042,8 @@ def api_recording_slots():
         # the currently-recording file.
         part_n = m.group(2)
         part_rank = (0, int(part_n)) if part_n is not None else (1, 0)
-        file_intervals.append((actual_start, eff_end, filename_start_sec, part_rank, f))
+        ended_reason = meta_entry.get("ended_reason", "unknown")
+        file_intervals.append((actual_start, eff_end, filename_start_sec, part_rank, f, ended_reason))
 
     if not file_intervals:
         return jsonify([])
@@ -3015,16 +3065,16 @@ def api_recording_slots():
             live_filename_start = latest_filename_start
 
         if live_filename_start is not None:
-            last_actual_start, last_end, last_filename_start, last_rank, last_name = file_intervals[-1]
+            last_actual_start, last_end, last_filename_start, last_rank, last_name, last_reason = file_intervals[-1]
             live_end = min(now_sec_in_day, ((last_filename_start // HOUR_SECS) + 1) * HOUR_SECS)
             if live_end > last_end:
-                file_intervals[-1] = (last_actual_start, live_end, last_filename_start, last_rank, last_name)
+                file_intervals[-1] = (last_actual_start, live_end, last_filename_start, last_rank, last_name, last_reason)
 
-    # Group by clock-hour. Filename_start determines the bucket (intrinsic to
-    # the file); actual_start drives the interval reported within that bucket.
+    # Group by clock-hour. Each entry is (actual_start, eff_end, ended_reason).
+    # ended_reason travels with each interval so gap boundaries can be labelled.
     hour_groups = defaultdict(list)
-    for actual_start, eff_end, filename_start_sec, _rank, _name in file_intervals:
-        hour_groups[filename_start_sec // HOUR_SECS].append((actual_start, eff_end))
+    for actual_start, eff_end, filename_start_sec, _rank, _name, ended_reason in file_intervals:
+        hour_groups[filename_start_sec // HOUR_SECS].append((actual_start, eff_end, ended_reason))
 
     # Anything ≥1s is reported as a real interruption.
     MIN_GAP_SEC = 1
@@ -3033,14 +3083,17 @@ def api_recording_slots():
     for hour in sorted(hour_groups.keys()):
         intervals = sorted(hour_groups[hour])
 
-        # Merge overlapping/touching intervals within the hour
-        merged = [intervals[0]]
-        for s, e in intervals[1:]:
-            ps, pe = merged[-1]
+        # Merge overlapping/touching intervals within the hour.
+        # Each merged entry is [start, end, ended_reason_of_last_contributor].
+        merged = [list(intervals[0])]
+        for s, e, r in intervals[1:]:
+            ps, pe, _ = merged[-1]
             if s <= pe:
-                merged[-1] = (ps, max(pe, e))
+                if e > pe:
+                    merged[-1][1] = e
+                    merged[-1][2] = r  # reason of the later (extending) part
             else:
-                merged.append((s, e))
+                merged.append([s, e, r])
 
         slot_from = merged[0][0]
         slot_to = merged[-1][1]
@@ -3050,9 +3103,13 @@ def api_recording_slots():
             gap_start = merged[i][1]
             gap_end = merged[i + 1][0]
             if gap_end - gap_start >= MIN_GAP_SEC:
-                gaps.append({"from_sec": gap_start, "to_sec": gap_end})
+                gaps.append({
+                    "from_sec": gap_start,
+                    "to_sec": gap_end,
+                    "reason": _gap_reason_label(merged[i][2]),
+                })
 
-        recorded_sec = sum(e - s for s, e in merged)
+        recorded_sec = sum(e - s for s, e, _ in merged)
         missing_sec = max(0, (slot_to - slot_from) - recorded_sec)
 
         is_live = (live_filename_start is not None and
@@ -3949,20 +4006,34 @@ def system_stats():
     upload_gb = round(net.bytes_sent / 1024**3, 2)
     download_gb = round(net.bytes_recv / 1024**3, 2)
 
-    # Get active recordings (running + error)
+    # Use active_recordings as the authoritative running count — the DB status
+    # can lag during restarting transitions, causing the displayed count to
+    # differ from the source list. active_recordings is always up-to-date.
+    with recording_lock:
+        live_running_ids = set(active_recordings.keys())
+    running_count = len(live_running_ids)
+
+    # Fetch sources shown in the sidebar. GROUP BY source_id prevents duplicate
+    # rows (possible in DBs created before the UNIQUE constraint was added).
     active_sources = query_db("""
-        SELECT 
+        SELECT
             i.name,
+            s.source_id,
             s.status,
             s.status_msg
         FROM schedules s
         JOIN input_sources i ON s.source_id = i.id
-        WHERE s.status IN ('running', 'error')
+        WHERE s.status IN ('running', 'restarting', 'error')
+        GROUP BY s.source_id
         ORDER BY s.status, i.name
     """)
 
-    # Count summary
-    running_count = sum(1 for s in active_sources if s['status'].lower() == 'running')
+    # Override DB status with live in-memory state so the sidebar always
+    # matches the running count.
+    for src in active_sources:
+        if src['source_id'] in live_running_ids:
+            src['status'] = 'running'
+
     error_count = sum(1 for s in active_sources if s['status'].lower() == 'error')
 
     return jsonify({

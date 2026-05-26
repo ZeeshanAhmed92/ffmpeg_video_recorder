@@ -626,28 +626,23 @@ function buildRecordingSlotsGallery(slots, container) {
     const missing = slot.missing_sec || 0;
     const gaps = Array.isArray(slot.gaps) ? slot.gaps : [];
     const isLive = !!slot.is_live;
-    const hasCorrupt = !!slot.has_corrupt;
 
     let missingHtml = '';
     if (missing > 0) {
-      const gapsList = gaps.map(g =>
-        `<div class="gap-item">Missing: ${formatTimePrecise(g.from_sec)} → ${formatTimePrecise(g.to_sec)} (${formatDuration(g.to_sec - g.from_sec)})</div>`
-      ).join('');
+      const gapsList = gaps.map(g => {
+        const reasonStr = g.reason ? ` — ${g.reason}` : '';
+        return `<div class="gap-item">Missing: ${formatTimePrecise(g.from_sec)} → ${formatTimePrecise(g.to_sec)} (${formatDuration(g.to_sec - g.from_sec)})${reasonStr}</div>`;
+      }).join('');
       missingHtml = `
         <div class="slot-missing">⚠ ${formatDuration(missing)} missing</div>
         ${gapsList}
       `;
     }
 
-    const corruptHtml = hasCorrupt
-      ? `<div class="slot-corrupt">✕ Contains unplayable file(s)</div>`
-      : '';
-
     const liveBadge = isLive ? `<span class="live-badge">● LIVE</span>` : '';
     const classes = ['thumbnail-card'];
     if (missing > 0) classes.push('has-gaps');
     if (isLive) classes.push('is-live');
-    if (hasCorrupt) classes.push('has-corrupt');
 
     html += `
       <div class="${classes.join(' ')}"
@@ -656,7 +651,6 @@ function buildRecordingSlotsGallery(slots, container) {
         <div class="time-info">
           <span class="time-range">${start} - ${end} ${liveBadge}</span>
           ${missingHtml}
-          ${corruptHtml}
         </div>
       </div>
     `;
@@ -880,6 +874,9 @@ function installTimelineHandlers(player) {
   // be played. Advancing past the broken file is the safer default — the
   // user can always click the bar to revisit.
   player._timelineErrorHandler = () => {
+    // Clear the Video.js error state immediately so its "unplayable" overlay
+    // never appears — we handle the bad fragment by auto-advancing instead.
+    player.error(null);
     const m = player.timelineMeta;
     if (!m) return;
     const next = m.currentSourceIdx + 1;

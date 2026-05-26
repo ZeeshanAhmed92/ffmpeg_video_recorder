@@ -190,14 +190,14 @@ async function updateDashboard() {
     const recNote = document.getElementById("rec-note");
 
     if (summary.total_active === 0) {
-      bigStat.textContent = "Idle";
+      bigStat.innerHTML = '<i class="fa-solid fa-circle-pause rec-card-icon idle"></i> Idle';
       bigStat.className = "big-stat status-idle";
       recNote.textContent = "No active recordings";
     } else {
-      const dot = summary.error > 0
-        ? '<span class="rec-dot error"></span>'
-        : '<span class="rec-dot"></span>';
-      bigStat.innerHTML = dot + summary.running;
+      const icon = summary.error > 0
+        ? '<i class="fa-solid fa-circle-exclamation rec-card-icon error"></i>'
+        : '<i class="fa-solid fa-circle-play rec-card-icon running"></i>';
+      bigStat.innerHTML = icon + summary.running;
       bigStat.className = "big-stat " + (summary.error > 0 ? "status-error" : "status-active");
       recNote.textContent = summary.total_active + " active schedule" + (summary.total_active > 1 ? "s" : "")
         + (summary.error > 0 ? ` · ${summary.error} error` : "");
@@ -209,32 +209,28 @@ async function updateDashboard() {
     if (activeSources.length === 0) {
       rightbar.innerHTML += '<p>No active recordings</p>';
     } else {
-      // Running section
-      const running = activeSources.filter(s => s.status.toLowerCase() === 'running');
-      if (running.length > 0) {
-        rightbar.innerHTML += '<div class="status-section"><h4>Recording</h4>';
-        running.forEach(s => {
-          rightbar.innerHTML += `
-            <div class="sidebar-source-row running" title="${s.status_msg || 'Running normally'}">
-              <span class="sidebar-dot running"></span>
-              <span class="sidebar-source-name">${s.name}</span>
-            </div>`;
-        });
-        rightbar.innerHTML += '</div>';
-      }
+      const groups = [
+        { key: 'running',    label: 'Recording',  icon: 'fa-solid fa-circle-play',        cls: 'running',    tip: 'Recording normally' },
+        { key: 'restarting', label: 'Restarting', icon: 'fa-solid fa-rotate',              cls: 'restarting', tip: 'Restarting…'        },
+        { key: 'error',      label: 'Failed',     icon: 'fa-solid fa-circle-exclamation',  cls: 'error',      tip: 'Recording error'    },
+      ];
 
-      const errors = activeSources.filter(s => s.status.toLowerCase() === 'error');
-      if (errors.length > 0) {
-        rightbar.innerHTML += '<div class="status-section"><h4>Failed</h4>';
-        errors.forEach(s => {
+      let serial = 1;
+      groups.forEach(({ key, label, icon, cls, tip }) => {
+        const list = activeSources.filter(s => s.status.toLowerCase() === key);
+        if (list.length === 0) return;
+
+        rightbar.innerHTML += `<div class="status-section"><h4>${label} (${list.length})</h4>`;
+        list.forEach(s => {
           rightbar.innerHTML += `
-            <div class="sidebar-source-row error" title="${s.status_msg || 'Unknown error'}">
-              <span class="sidebar-dot error"></span>
+            <div class="sidebar-source-row ${cls}" title="${s.status_msg || tip}">
+              <span class="src-num">${serial++}</span>
+              <i class="${icon} status-icon ${cls}"></i>
               <span class="sidebar-source-name">${s.name}</span>
             </div>`;
         });
         rightbar.innerHTML += '</div>';
-      }
+      });
     }
 
   } catch (err) {
