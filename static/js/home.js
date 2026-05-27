@@ -2,7 +2,6 @@
 let dashboardInterval = null;
 let currentPage = "home";
 
-// Cache DOM elements once (better performance)
 const layout   = document.querySelector('.layout');
 const rightbar = document.getElementById('rightbar');
 const toggleBtn = document.getElementById('toggle-rightbar');
@@ -12,12 +11,18 @@ async function loadHome() {
 
   const container = document.getElementById('content');
   container.innerHTML = `
-    <div class="page-eyebrow">Overview</div>
-    <div class="page-title">Dashboard</div>
+    <div class="dash-header">
+      <div>
+        <div class="page-eyebrow"><i class="fa-solid fa-tower-broadcast"></i>&nbsp; Live Monitoring</div>
+        <div class="page-title">FFmpeg Recording Dashboard</div>
+      </div>
+      <div class="dash-updated"><i class="fa-regular fa-clock"></i> <span id="dash-updated-time">—</span></div>
+    </div>
+
     <div class="dashboard-grid">
 
       <div class="dash-card" id="resource-card">
-        <h4><i class="fa-solid fa-microchip"></i> System</h4>
+        <h4><i class="fa-solid fa-microchip"></i> System Resources</h4>
         <div class="resource-row">
           <span class="label">CPU</span>
           <div class="stat-bar-track"><div class="stat-bar-fill" id="cpu-bar" style="width:0%"></div></div>
@@ -28,13 +33,38 @@ async function loadHome() {
           <div class="stat-bar-track"><div class="stat-bar-fill" id="ram-bar" style="width:0%"></div></div>
           <span class="value" id="ram-value">--%</span>
         </div>
-        <p class="note">Live · updates every 10 s</p>
+        <p class="note"><i class="fa-solid fa-circle" style="color:var(--green-light);font-size:7px;vertical-align:middle"></i> Live &middot; updates every 10 s</p>
       </div>
 
       <div class="dash-card" id="recording-card">
-        <h4><i class="fa-solid fa-circle-dot"></i> Recording</h4>
-        <div class="big-stat status-idle" id="rec-big">--</div>
+        <h4><i class="fa-solid fa-circle-dot"></i> Recording Status</h4>
+        <div class="rec-status-wrap">
+          <div class="big-stat status-idle" id="rec-big">--</div>
+          <div class="rec-status-pills" id="rec-status-pills"></div>
+        </div>
         <p class="note" id="rec-note">Loading…</p>
+      </div>
+
+      <div class="dash-card" id="sources-card">
+        <h4><i class="fa-solid fa-satellite-dish"></i> Sources</h4>
+        <div class="sources-stat-grid" id="sources-stat-grid">
+          <div class="src-stat-cell">
+            <div class="src-stat-val" id="src-total">--</div>
+            <div class="src-stat-label">Total</div>
+          </div>
+          <div class="src-stat-cell running">
+            <div class="src-stat-val" id="src-running">--</div>
+            <div class="src-stat-label"><i class="fa-solid fa-circle-play"></i> Recording</div>
+          </div>
+          <div class="src-stat-cell error">
+            <div class="src-stat-val" id="src-error">--</div>
+            <div class="src-stat-label"><i class="fa-solid fa-circle-exclamation"></i> Error</div>
+          </div>
+          <div class="src-stat-cell idle">
+            <div class="src-stat-val" id="src-idle">--</div>
+            <div class="src-stat-label"><i class="fa-solid fa-circle-pause"></i> Idle</div>
+          </div>
+        </div>
       </div>
 
       <div class="dash-card" id="disk-card">
@@ -45,14 +75,14 @@ async function loadHome() {
       </div>
 
       <div class="dash-card" id="network-card">
-        <h4><i class="fa-solid fa-wifi"></i> Network</h4>
+        <h4><i class="fa-solid fa-wifi"></i> Network I/O</h4>
         <div class="net-row">
           <i class="fa-solid fa-arrow-up"></i>
-          <div><div id="net-upload" style="font-size:14px;font-weight:700">-- GB</div><div class="net-label">Upload</div></div>
+          <div><div id="net-upload" style="font-size:14px;font-weight:700">-- GB</div><div class="net-label">Upload (sent)</div></div>
         </div>
         <div class="net-row">
           <i class="fa-solid fa-arrow-down"></i>
-          <div><div id="net-download" style="font-size:14px;font-weight:700">-- GB</div><div class="net-label">Download</div></div>
+          <div><div id="net-download" style="font-size:14px;font-weight:700">-- GB</div><div class="net-label">Download (recv)</div></div>
         </div>
         <p class="note">Cumulative since boot</p>
       </div>
@@ -60,13 +90,12 @@ async function loadHome() {
     </div>
   `;
 
-  updateDashboard();  // Run once after rendering
+  updateDashboard();
 }
 
 
 /* ---------- Central Navigation ---------- */
 function navigateTo(page) {
-  // Update active nav link
   document.querySelectorAll('.sidebar nav a').forEach(a => {
     a.classList.toggle('active', a.dataset.page === page);
   });
@@ -87,7 +116,6 @@ function navigateTo(page) {
 
   handleDashboardRefresh();
 
-  // Dispatch to the correct page loader
   switch (page) {
     case 'home':       loadHome();           break;
     case 'sources':    loadSources();        break;
@@ -104,7 +132,7 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 
-/* ---------- Right Sidebar Toggle (manual button) ---------- */
+/* ---------- Right Sidebar Toggle ---------- */
 toggleBtn.addEventListener('click', () => {
   const hidden = rightbar.classList.toggle('hidden');
   layout.classList.toggle('rightbar-hidden', hidden);
@@ -118,9 +146,7 @@ toggleBtn.addEventListener('click', () => {
 /* ---------- Helpers ---------- */
 function hideChannelSidebar() {
   const channelSidebar = document.getElementById('channel_sidebar');
-  if (channelSidebar) {
-    channelSidebar.classList.remove('visible');
-  }
+  if (channelSidebar) channelSidebar.classList.remove('visible');
 }
 
 function getSessionId() {
@@ -130,34 +156,47 @@ function getSessionId() {
 }
 
 
-/* ---------- Auto Refresh Logic ---------- */
+/* ---------- Auto Refresh ---------- */
 function handleDashboardRefresh() {
   if (currentPage === "home") {
     if (!dashboardInterval) {
       updateDashboard();
       dashboardInterval = setInterval(updateDashboard, 10000);
-      console.log("Dashboard auto-refresh started");
     }
   } else {
     if (dashboardInterval) {
       clearInterval(dashboardInterval);
       dashboardInterval = null;
-      console.log("Dashboard auto-refresh stopped");
     }
   }
 }
 
 
-/* ---------- Dashboard Update Function ---------- */
+/* ---------- Status config ---------- */
+const STATUS_CFG = {
+  running:    { label: 'Recording',   icon: 'fa-solid fa-circle-play',        cls: 'running',    tip: 'Recording normally' },
+  restarting: { label: 'Restarting',  icon: 'fa-solid fa-rotate',             cls: 'restarting', tip: 'Restarting after crash' },
+  error:      { label: 'Error',       icon: 'fa-solid fa-circle-exclamation', cls: 'error',      tip: 'Recording failed' },
+  idle:       { label: 'Not Active',  icon: 'fa-regular fa-circle-pause',     cls: 'idle',       tip: 'No active schedule slot' },
+};
+const STATUS_ORDER = ['running', 'restarting', 'error', 'idle'];
+
+
+/* ---------- Dashboard Update ---------- */
 async function updateDashboard() {
   try {
     const res = await fetch('/api/system_stats');
     const data = await res.json();
 
-    // ── System Resources ───────────────────────────────────────────────
-    const cpu = data.cpu;
-    const ram = data.ram;
+    // ── Timestamp ─────────────────────────────────────────────────────────
+    const el = document.getElementById('dash-updated-time');
+    if (el) {
+      const now = new Date();
+      el.textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
 
+    // ── System Resources ──────────────────────────────────────────────────
+    const cpu = data.cpu, ram = data.ram;
     document.getElementById("cpu-value").textContent = cpu + "%";
     document.getElementById("ram-value").textContent = ram + "%";
 
@@ -169,7 +208,7 @@ async function updateDashboard() {
     ramBar.style.width = ram + "%";
     ramBar.className = "stat-bar-fill" + (ram >= 90 ? " alert" : ram >= 75 ? " warn" : "");
 
-    // ── Storage ────────────────────────────────────────────────────────
+    // ── Storage ───────────────────────────────────────────────────────────
     const dp = data.disk_percent;
     document.getElementById("disk-percent-val").textContent = dp + "%";
     document.getElementById("disk-note").textContent =
@@ -178,65 +217,124 @@ async function updateDashboard() {
     diskBar.style.width = dp + "%";
     diskBar.className = "disk-bar-fill" + (dp >= 90 ? " alert" : dp >= 75 ? " warn" : "");
 
-    // ── Network ────────────────────────────────────────────────────────
+    // ── Network ───────────────────────────────────────────────────────────
     document.getElementById("net-upload").textContent   = data.upload_gb   + " GB";
     document.getElementById("net-download").textContent = data.download_gb + " GB";
 
-    // ── Recording Status ───────────────────────────────────────────────
-    const summary = data.recording_summary || { running: 0, error: 0, total_active: 0 };
-    const activeSources = data.active_sources || [];
+    // ── Recording Status card ─────────────────────────────────────────────
+    const summary = data.recording_summary || {};
+    const allSources = data.all_sources || [];
+    const running    = summary.running    || 0;
+    const errors     = summary.error      || 0;
+    const restarting = summary.restarting || 0;
+    const total      = summary.total      || 0;
 
     const bigStat = document.getElementById("rec-big");
     const recNote = document.getElementById("rec-note");
+    const pills   = document.getElementById("rec-status-pills");
 
-    if (summary.total_active === 0) {
-      bigStat.innerHTML = '<i class="fa-solid fa-circle-pause rec-card-icon idle"></i> Idle';
+    if (running === 0 && errors === 0 && restarting === 0) {
+      bigStat.innerHTML = '<i class="fa-regular fa-circle-pause rec-card-icon idle"></i> Idle';
       bigStat.className = "big-stat status-idle";
       recNote.textContent = "No active recordings";
     } else {
-      const icon = summary.error > 0
+      const icon = errors > 0
         ? '<i class="fa-solid fa-circle-exclamation rec-card-icon error"></i>'
         : '<i class="fa-solid fa-circle-play rec-card-icon running"></i>';
-      bigStat.innerHTML = icon + summary.running;
-      bigStat.className = "big-stat " + (summary.error > 0 ? "status-error" : "status-active");
-      recNote.textContent = summary.total_active + " active schedule" + (summary.total_active > 1 ? "s" : "")
-        + (summary.error > 0 ? ` · ${summary.error} error` : "");
+      bigStat.innerHTML = icon + running;
+      bigStat.className = "big-stat " + (errors > 0 ? "status-error" : "status-active");
+      const parts = [`${total} total`];
+      if (restarting) parts.push(`${restarting} restarting`);
+      if (errors)     parts.push(`${errors} error`);
+      recNote.textContent = parts.join(' · ');
     }
 
-    // ── Right Sidebar: Detailed badges ─────────────────────────────────
-    rightbar.innerHTML = '<h3>Status</h3>';
-
-    if (activeSources.length === 0) {
-      rightbar.innerHTML += '<p>No active recordings</p>';
-    } else {
-      const groups = [
-        { key: 'running',    label: 'Recording',  icon: 'fa-solid fa-circle-play',        cls: 'running',    tip: 'Recording normally' },
-        { key: 'restarting', label: 'Restarting', icon: 'fa-solid fa-rotate',              cls: 'restarting', tip: 'Restarting…'        },
-        { key: 'error',      label: 'Failed',     icon: 'fa-solid fa-circle-exclamation',  cls: 'error',      tip: 'Recording error'    },
-      ];
-
-      let serial = 1;
-      groups.forEach(({ key, label, icon, cls, tip }) => {
-        const list = activeSources.filter(s => s.status.toLowerCase() === key);
-        if (list.length === 0) return;
-
-        rightbar.innerHTML += `<div class="status-section"><h4>${label} (${list.length})</h4>`;
-        list.forEach(s => {
-          rightbar.innerHTML += `
-            <div class="sidebar-source-row ${cls}" title="${s.status_msg || tip}">
-              <span class="src-num">${serial++}</span>
-              <i class="${icon} status-icon ${cls}"></i>
-              <span class="sidebar-source-name">${s.name}</span>
-            </div>`;
-        });
-        rightbar.innerHTML += '</div>';
-      });
+    // Status pills inside the recording card
+    if (pills) {
+      let pillsHtml = '';
+      if (running)    pillsHtml += `<span class="status-pill running"><i class="fa-solid fa-circle-play"></i> ${running} Recording</span>`;
+      if (restarting) pillsHtml += `<span class="status-pill restarting"><i class="fa-solid fa-rotate"></i> ${restarting} Restarting</span>`;
+      if (errors)     pillsHtml += `<span class="status-pill error"><i class="fa-solid fa-circle-exclamation"></i> ${errors} Error</span>`;
+      pills.innerHTML = pillsHtml;
     }
+
+    // ── Sources card ──────────────────────────────────────────────────────
+    const idle = summary.idle || 0;
+    const setTxt = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+    setTxt('src-total',   total);
+    setTxt('src-running', running);
+    setTxt('src-error',   errors);
+    setTxt('src-idle',    idle);
+
+    // ── Right Sidebar ─────────────────────────────────────────────────────
+    _renderSidebar(allSources, summary);
 
   } catch (err) {
     console.error("Failed to load system stats:", err);
   }
 }
+
+
+function _renderSidebar(allSources, summary) {
+  const running    = summary.running    || 0;
+  const errors     = summary.error      || 0;
+  const restarting = summary.restarting || 0;
+  const total      = summary.total      || allSources.length;
+
+  // Header with summary chips
+  let html = `
+    <div class="sb-header">
+      <span class="sb-title">Sources</span>
+      <span class="sb-count">${total} total</span>
+    </div>
+    <div class="sb-summary-chips">
+      ${running    ? `<span class="sb-chip running"><i class="fa-solid fa-circle-play"></i> ${running}</span>` : ''}
+      ${restarting ? `<span class="sb-chip restarting"><i class="fa-solid fa-rotate"></i> ${restarting}</span>` : ''}
+      ${errors     ? `<span class="sb-chip error"><i class="fa-solid fa-circle-exclamation"></i> ${errors}</span>` : ''}
+    </div>
+  `;
+
+  if (allSources.length === 0) {
+    html += '<p class="sb-empty">No sources configured</p>';
+    rightbar.innerHTML = html;
+    return;
+  }
+
+  // Group sources by status in priority order
+  const grouped = {};
+  STATUS_ORDER.forEach(k => { grouped[k] = []; });
+  allSources.forEach(s => {
+    const key = STATUS_ORDER.includes(s.status) ? s.status : 'idle';
+    grouped[key].push(s);
+  });
+
+  STATUS_ORDER.forEach(key => {
+    const list = grouped[key];
+    if (list.length === 0) return;
+    const cfg = STATUS_CFG[key];
+
+    html += `
+      <div class="sb-group">
+        <div class="sb-group-label">
+          <i class="${cfg.icon} sb-group-icon ${cfg.cls}"></i>
+          ${cfg.label}
+          <span class="sb-group-count">${list.length}</span>
+        </div>
+    `;
+    list.forEach(s => {
+      const tip = s.status_msg || cfg.tip;
+      html += `
+        <div class="sb-source-row ${cfg.cls}" title="${tip}">
+          <i class="${cfg.icon} sb-status-icon ${cfg.cls}"></i>
+          <span class="sb-source-name">${s.name}</span>
+        </div>`;
+    });
+    html += '</div>';
+  });
+
+  rightbar.innerHTML = html;
+}
+
 
 /* ---------- Expose Session ID ---------- */
 window.SESSION_ID = getSessionId();

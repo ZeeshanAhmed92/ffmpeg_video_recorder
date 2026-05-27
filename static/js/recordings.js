@@ -715,7 +715,9 @@ function mountHourTimeline(slot, recording, player) {
   }
 
   const hourStart = Math.floor(slot.from_sec / HOUR_SECS) * HOUR_SECS;
-  const hourEnd = hourStart + HOUR_SECS;
+  // Extend to cover the full slot range (supports multi-hour slider plays).
+  const rawEnd = Math.max(slot.to_sec, hourStart + HOUR_SECS);
+  const hourEnd = Math.ceil(rawEnd / HOUR_SECS) * HOUR_SECS;
 
   // The backend now hands us one source descriptor per recorded interval.
   // Each is independently playable — clicking the bar finds the right source
@@ -743,6 +745,7 @@ function mountHourTimeline(slot, recording, player) {
     slot,
     hourStart,
     hourEnd,
+    totalSecs: hourEnd - hourStart,
     recordedIntervals: computeRecordedIntervals(slot),
     sources,
     currentSourceIdx: 0,
@@ -757,7 +760,7 @@ function renderTimelineBands() {
   const meta = window.player && window.player.timelineMeta;
   if (!meta || !meta.el) return;
 
-  const { slot, hourStart, hourEnd } = meta;
+  const { slot, hourStart, hourEnd, totalSecs } = meta;
   meta.recordedIntervals = computeRecordedIntervals(slot);
 
   const now = nowSecOfDay();
@@ -786,8 +789,8 @@ function renderTimelineBands() {
   }
 
   const html = bands.map(b => {
-    const left  = ((b.sW - hourStart) / HOUR_SECS) * 100;
-    const width = ((b.eW - b.sW)       / HOUR_SECS) * 100;
+    const left  = ((b.sW - hourStart) / totalSecs) * 100;
+    const width = ((b.eW - b.sW)       / totalSecs) * 100;
     const minW  = b.kind === 'red' ? 'min-width:3px;' : '';
     return `<div class="band ${b.kind}" data-from="${b.sW}" data-to="${b.eW}" `
          + `title="${fmtAMPM(b.sW)} – ${fmtAMPM(b.eW)}" `
@@ -799,7 +802,7 @@ function renderTimelineBands() {
     + `<div class="playhead" id="hour-timeline-playhead">`
     +   `<span class="playhead-label" id="hour-timeline-playhead-label"></span>`
     + `</div>`
-    + renderTimelineTicks(hourStart);
+    + renderTimelineTicks(hourStart, totalSecs);
 
   updatePlayhead();
 }
@@ -812,11 +815,15 @@ function fmtHHMMSS(sec) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function renderTimelineTicks(hourStart) {
+function renderTimelineTicks(hourStart, totalSecs) {
+  // Scale tick interval to always produce ~12 ticks, rounded to nearest minute.
+  const rawInterval = totalSecs / 12;
+  const tickSec = Math.max(60, Math.round(rawInterval / 60) * 60);
+  const tickCount = Math.round(totalSecs / tickSec);
   let html = '';
-  for (let i = 0; i <= 12; i++) {
-    const pct = (i / 12) * 100;
-    const sec = hourStart + i * 300;
+  for (let i = 0; i <= tickCount; i++) {
+    const pct = (i * tickSec / totalSecs) * 100;
+    const sec = hourStart + i * tickSec;
     const major = (i % 3 === 0);
     const label = major ? fmtTickLabel(sec) : '';
     html += `<span class="tick ${major ? 'major' : ''}" style="left:${pct}%">${label}</span>`;
@@ -913,7 +920,7 @@ function onTimelineClick(e, player) {
 
   const rect = meta.el.getBoundingClientRect();
   const x = e.clientX - rect.left;
-  const wall = meta.hourStart + Math.max(0, Math.min(1, x / rect.width)) * HOUR_SECS;
+  const wall = meta.hourStart + Math.max(0, Math.min(1, x / rect.width)) * meta.totalSecs;
 
   const idx = findSourceIdxForWall(wall, meta.sources);
   if (idx < 0) return;
@@ -1079,7 +1086,7 @@ function updatePlayhead() {
   if (!head) return;
   const wall = playerTimeToWall(window.player.currentTime(), meta);
   if (wall === null || isNaN(wall)) return;
-  const pct = ((wall - meta.hourStart) / HOUR_SECS) * 100;
+  const pct = ((wall - meta.hourStart) / meta.totalSecs) * 100;
   const clamped = Math.max(0, Math.min(100, pct));
   head.style.left = `${clamped}%`;
   const label = head.querySelector('#hour-timeline-playhead-label');
@@ -1179,12 +1186,18 @@ try {
       toSec
     };
 
-    // Mount custom hour timeline if this is a slot click (not slider play).
-    if (slotForTimeline) {
-      mountHourTimeline(slotForTimeline, recordings[0], window.player);
-    } else {
-      unmountHourTimeline();
-    }
+    // Mount the timeline for both slot clicks and slider plays.
+    // For slider plays slotForTimeline is absent, so build a synthetic slot
+    // covering the full selected range so the seek bar spans multiple hours.
+    const slotToMount = slotForTimeline || {
+      from_sec: fromSec,
+      to_sec:   toSec,
+      source,
+      date,
+      gaps:     [],
+      is_live:  recordings.some(r => r.is_live),
+    };
+    mountHourTimeline(slotToMount, recordings[0], window.player);
 
      // Update trim button states after video is loaded
     updateTrimButtonStates();
@@ -1330,27 +1343,37 @@ function updateTrimButtonStates() {
 
 function trim_start_btn_clicked() {
   if (!window.player) return;
-
-  trimStartTime = window.player.currentTime();
-
   const meta = window.player.trimMeta;
-  const absStart = Math.round(meta.fromSec + trimStartTime);
+  const timelineMeta = window.player.timelineMeta;
+
+  let absStart;
+  if (timelineMeta && timelineMeta.sources) {
+    absStart = Math.round(playerTimeToWall(window.player.currentTime(), timelineMeta));
+    trimStartTime = absStart - (meta.fromSec || 0);
+  } else {
+    trimStartTime = window.player.currentTime();
+    absStart = Math.round((meta.fromSec || 0) + trimStartTime);
+  }
   document.getElementById('trim-start-label').textContent = secondsToAmPm(absStart % 86400);
   updateTrimButtonStates();
-
 }
 
 function trim_stop_btn_clicked() {
-  
-
   if (!window.player || trimStartTime === null) return;
-    const meta = window.player.trimMeta;
-    window._trimDate = meta.date;
-    window._trimFromSec = meta.fromSec;
-    window._trimStopTime = window.player.currentTime();
+  const meta = window.player.trimMeta;
+  const timelineMeta = window.player.timelineMeta;
 
-  
-  const absStop = Math.round(window._trimFromSec + window._trimStopTime);
+  window._trimDate = meta.date;
+  window._trimFromSec = meta.fromSec || 0;
+
+  let absStop;
+  if (timelineMeta && timelineMeta.sources) {
+    absStop = Math.round(playerTimeToWall(window.player.currentTime(), timelineMeta));
+    window._trimStopTime = absStop - window._trimFromSec;
+  } else {
+    window._trimStopTime = window.player.currentTime();
+    absStop = Math.round(window._trimFromSec + window._trimStopTime);
+  }
   document.getElementById('trim-stop-label').textContent = secondsToAmPm(absStop % 86400);
   updateTrimButtonStates();
 }

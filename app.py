@@ -554,22 +554,115 @@ def detect_stream_codec(source_url):
         return None
 
 
-def detect_audio_codec(source_url):
-    """Detect audio codec of a live stream using ffprobe. Returns codec name (e.g. 'mp3', 'aac', 'ac3') or None."""
+def detect_audio_codec(source_url, timeout_sec=8):
+    """Detect audio codec of a live stream using ffprobe.
+
+    Returns codec name (e.g. 'mp3', 'aac', 'ac3') when the audio stream has
+    valid parameters (non-zero sample_rate and channels), or None when:
+      - no audio stream is found
+      - the audio stream exists but has sample_rate=0 or channels=0 (broken
+        MPEG-TS PMT entry with no usable codec parameters — attempting AAC
+        transcoding would crash ffmpeg's filter graph with time_base=1/0)
+    """
     try:
-        result = subprocess.check_output([
+        raw = subprocess.check_output([
             'ffprobe', '-v', 'error',
-            '-timeout', '15000000',
+            '-timeout', f'{int(timeout_sec * 1_000_000)}',
+            '-analyzeduration', f'{int(timeout_sec * 1_000_000)}',
+            '-probesize', '5000000',
             '-select_streams', 'a:0',
-            '-show_entries', 'stream=codec_name',
-            '-of', 'default=noprint_wrappers=1:nokey=1',
+            '-show_entries', 'stream=codec_name,sample_rate,channels',
+            '-of', 'default=noprint_wrappers=1',
             source_url
-        ], timeout=15, stderr=subprocess.DEVNULL).decode().strip().lower()
-        logger.info(f"Detected audio codec: {result} for {source_url}")
-        return result
+        ], timeout=timeout_sec + 2, stderr=subprocess.DEVNULL).decode().strip()
+
+        params: dict[str, str] = {}
+        for line in raw.splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                params[k.strip()] = v.strip()
+
+        codec = params.get('codec_name', '').strip().lower()
+        sample_rate = int(params.get('sample_rate', '0') or '0')
+        channels = int(params.get('channels', '0') or '0')
+
+        if not codec:
+            logger.info(f"No audio stream detected for {source_url}")
+            return None
+
+        if sample_rate == 0 or channels == 0:
+            logger.warning(
+                f"Audio codec '{codec}' detected for {source_url} "
+                f"but sample_rate={sample_rate}, channels={channels} — "
+                f"broken PMT entry, recording without audio"
+            )
+            return None
+
+        logger.info(f"Detected audio: codec={codec} sample_rate={sample_rate} channels={channels} for {source_url}")
+        return codec
     except Exception as e:
         logger.warning(f"ffprobe audio codec detection failed for {source_url}: {e}")
         return None
+
+def _detect_audio_from_segments(live_folder, source_folder=None):
+    """Probe audio codec from local files when the live UDP probe fails.
+
+    Tries in order:
+      1. Most-recent HLS .ts segment (fast, but may have no audio if previous
+         run also recorded video-only).
+      2. Recent closed hourly MP4 archive files (reliable — they were written
+         by an earlier run that may have had correct audio detection).
+
+    Used as a fallback when detect_audio_codec() fails on the live UDP
+    multicast URL (e.g. no multicast route / no IGMP membership at probe time).
+    Returns codec name or None.
+    """
+    import glob as _glob
+
+    def _probe_file(path):
+        try:
+            raw = subprocess.check_output([
+                'ffprobe', '-v', 'error',
+                '-select_streams', 'a:0',
+                '-show_entries', 'stream=codec_name,sample_rate,channels',
+                '-of', 'default=noprint_wrappers=1',
+                path
+            ], timeout=5, stderr=subprocess.DEVNULL).decode().strip()
+            params = {}
+            for line in raw.splitlines():
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    params[k.strip()] = v.strip()
+            codec = params.get('codec_name', '').strip().lower()
+            sample_rate = int(params.get('sample_rate', '0') or '0')
+            channels = int(params.get('channels', '0') or '0')
+            if codec and sample_rate > 0 and channels > 0:
+                return codec
+        except Exception:
+            pass
+        return None
+
+    # 1. Most-recent live TS segment.
+    ts_files = sorted(_glob.glob(os.path.join(live_folder, 'seg_*.ts')))
+    if ts_files:
+        result = _probe_file(ts_files[-1])
+        if result:
+            return result
+
+    # 2. Recent closed hourly MP4 archives (exclude _p files — they may have
+    #    no moov yet, and they might have been created during a broken run).
+    if source_folder:
+        mp4_files = sorted(
+            f for f in _glob.glob(os.path.join(source_folder, '*', '*.mp4'))
+            if SEGMENT_RE.match(os.path.basename(f))  # only HHMM.mp4, not _p
+        )
+        for mp4 in reversed(mp4_files[-5:]):
+            result = _probe_file(mp4)
+            if result:
+                return result
+
+    return None
+
 
 def get_aspect_ratio_bsf(codec):
     """Return correct aspect ratio bitstream filter args based on codec"""
@@ -624,7 +717,17 @@ def get_input_flags_for_url(url):
         ]
     if scheme == "udp":
         # No -timeout: UDP silence ≠ dead source.
-        return list(common)
+        # Larger analyzeduration/probesize than the default common block: some
+        # MPEG-TS UDP streams carry MP3 audio with 0-channel/0-sample-rate PMT
+        # entries. The MP3 decoder needs to read actual bitstream frames to fill
+        # in those params; 2s/1 MB is often not enough and ffmpeg reports
+        # "time_base=1/0" when configuring the AAC encoder's filter graph.
+        # 10s/5 MB gives ffmpeg time to decode a few MP3 frames first.
+        return [
+            "-fflags", "+discardcorrupt+genpts",
+            "-analyzeduration", "10000000",
+            "-probesize", "5000000",
+        ]
     # Unknown protocol → preserve old behavior (bounded I/O timeout).
     return ["-timeout", "15000000", *common]
 
@@ -808,16 +911,29 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         ingest_url = source_url
         is_udp = source_url.lower().startswith("udp://")
         if is_udp:
-            # UDP multicast: ffprobe blocks until the multicast group is joined
-            # and data arrives, which reliably hits the 15 s timeout on every
-            # start attempt (including supervisor restarts). Skip both probes —
-            # ffmpeg with -c copy doesn't need the codec name upfront.
-            # Force audio_codec = 'mp3' so mp4_audio_flags always transcodes to
-            # AAC — UDP MPEG-TS streams frequently carry MP3 with 0-channel /
-            # no-sample-rate metadata that makes the segment muxer fail on copy.
+            # UDP multicast: skip video codec probe (ffprobe can block for 15 s
+            # waiting for multicast data; ffmpeg with -c:v copy doesn't need it).
+            # Audio probe uses a short timeout (8 s) to check whether the stream's
+            # MPEG-TS PMT carries valid sample_rate/channels for the audio PID.
+            # Some UDP streams declare an audio program in the PMT but never send
+            # actual audio packets, or carry MP3 with sample_rate=0/channels=0.
+            # In those cases detect_audio_codec returns None and we disable audio
+            # entirely (mp4_audio_flags=["-an"]) to avoid the ffmpeg filter graph
+            # crash (time_base=1/0 in the abuffer when sample_rate=0).
             codec = None
-            audio_codec = 'mp3'
-            logger.info(f"UDP source — skipping ffprobe, forcing AAC audio transcode")
+            audio_codec = detect_audio_codec(source_url, timeout_sec=8)
+            if audio_codec is None:
+                # Live probe failed (timeout / no multicast route at startup).
+                # Fall back to probing local files (TS segments then closed MP4
+                # archives) which don't require joining the multicast group.
+                fallback = _detect_audio_from_segments(live_folder, source_folder)
+                if fallback:
+                    audio_codec = fallback
+                    logger.info(f"UDP source — live probe failed, TS segment fallback: audio={audio_codec}")
+                else:
+                    logger.info(f"UDP source — no valid audio detected, recording video-only")
+            if audio_codec:
+                logger.info(f"UDP source — audio={audio_codec}")
         else:
             # Codec lookup order: caller-provided → DB cache → live ffprobe.
             # The supervisor/gap-checker restart paths don't pass cached_codec, so
@@ -838,10 +954,31 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
                     execute_db("UPDATE input_sources SET codec=? WHERE id=?", [codec, source_id])
             audio_codec = detect_audio_codec(source_url)
         aspect_bsf = get_aspect_ratio_bsf(codec)
-        # mp3 in MPEG-TS often lacks sample-rate/channel info in the container
-        # headers; the segment muxer fails with "sample rate not set" when trying
-        # to write the MP4 moov header. Transcode to AAC to avoid this.
-        mp4_audio_flags = ["-c:a", "aac", "-b:a", "128k"] if audio_codec == "mp3" else ["-c:a", "copy"]
+        # audio_codec is None → no usable audio (broken PMT or no audio stream);
+        # use -an so ffmpeg doesn't crash trying to set up a filter graph for a
+        # stream with sample_rate=0.
+        # UDP sources always transcode to AAC regardless of input codec: broadcast
+        # MPEG-TS commonly carries MP2 or MP3, neither of which is reliably valid
+        # in the MP4 container for browser playback.
+        # MP3 from non-UDP sources → same AAC transcode (PMT often lacks frame
+        # size info, causing "sample rate not set" errors when copied into MP4).
+        # Anything else (AAC, AC-3) from non-UDP → copy (already MP4-compatible).
+        if audio_codec is None:
+            mp4_audio_flags = ["-an"]
+        elif audio_codec in ("mp3", "mp2") or (is_udp and audio_codec != "aac"):
+            mp4_audio_flags = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+        else:
+            mp4_audio_flags = ["-c:a", "copy"]
+
+    # HLS output always transcodes audio to AAC (mpegts muxer needs ADTS headers).
+    # Only disable audio when the source has NO valid audio (broken PMT, no
+    # audio packets). YouTube pipe sources always have valid audio even though
+    # audio_codec=None there — yt_cmd being set is the YouTube discriminator.
+    hls_audio_flags = (
+        ["-an"] if (audio_codec is None and yt_cmd is None)
+        else (["-c:a", "copy"] if audio_codec == "aac"
+              else ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"])
+    )
 
     #cpu recording command
     is_youtube_source = yt_cmd is not None
@@ -911,7 +1048,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         # delete_segments).
         "-map", "0",
         "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "128k",
+        *hls_audio_flags,
         "-f", "hls",
         "-hls_time", "2",
         "-hls_list_size", "1800",
@@ -4013,9 +4150,9 @@ def system_stats():
         live_running_ids = set(active_recordings.keys())
     running_count = len(live_running_ids)
 
-    # Fetch sources shown in the sidebar. GROUP BY source_id prevents duplicate
-    # rows (possible in DBs created before the UNIQUE constraint was added).
-    active_sources = query_db("""
+    # Fetch the best active status per source (running > restarting > error).
+    # GROUP BY source_id prevents duplicate rows from multi-slot schedules.
+    active_status_rows = query_db("""
         SELECT
             i.name,
             s.source_id,
@@ -4027,14 +4164,27 @@ def system_stats():
         GROUP BY s.source_id
         ORDER BY s.status, i.name
     """)
+    active_by_id = {r['source_id']: r for r in active_status_rows}
 
-    # Override DB status with live in-memory state so the sidebar always
-    # matches the running count.
-    for src in active_sources:
-        if src['source_id'] in live_running_ids:
-            src['status'] = 'running'
+    # All sources — merge DB status with live in-memory state.
+    all_sources_raw = query_db(
+        "SELECT id, name FROM input_sources ORDER BY name"
+    )
+    all_sources = []
+    for src in all_sources_raw:
+        sid = src['id']
+        if sid in live_running_ids:
+            status, msg = 'running', ''
+        elif sid in active_by_id:
+            row = active_by_id[sid]
+            status, msg = row['status'], row['status_msg'] or ''
+        else:
+            status, msg = 'idle', ''
+        all_sources.append({'name': src['name'], 'status': status, 'status_msg': msg})
 
-    error_count = sum(1 for s in active_sources if s['status'].lower() == 'error')
+    error_count     = sum(1 for s in all_sources if s['status'] == 'error')
+    restart_count   = sum(1 for s in all_sources if s['status'] == 'restarting')
+    idle_count      = sum(1 for s in all_sources if s['status'] == 'idle')
 
     return jsonify({
         "cpu": cpu,
@@ -4042,16 +4192,17 @@ def system_stats():
         "disk_percent": disk_percent,
         "disk_free_gb": round((disk_total - disk_used) / 1024**3, 1),
         "disk_total_gb": round(disk_total / 1024**3, 1),
-         "upload_gb": upload_gb,
-         "download_gb": download_gb,
-        
-        # New fields for recording status
+        "upload_gb": upload_gb,
+        "download_gb": download_gb,
         "recording_summary": {
-            "running": running_count,
-            "error": error_count,
-            "total_active": running_count + error_count
+            "running":     running_count,
+            "restarting":  restart_count,
+            "error":       error_count,
+            "idle":        idle_count,
+            "total":       len(all_sources),
+            "total_active": running_count + error_count + restart_count,
         },
-        "active_sources": active_sources  # list of {name, status, status_msg}
+        "all_sources": all_sources,   # every source with its current status
     })
 
 
