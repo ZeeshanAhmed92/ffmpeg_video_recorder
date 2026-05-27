@@ -20,6 +20,7 @@ from logging.handlers import TimedRotatingFileHandler
 from init_db import init_db
 import psutil
 import shutil
+import signal
 from contextlib import contextmanager
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -36,6 +37,58 @@ DB = "app_database.db"
 
 active_recordings = {}
 recording_schedules = {}
+
+# ── PID tracking ─────────────────────────────────────────────────────────────
+# Persist ffmpeg PIDs across app restarts so orphaned processes are killed
+# when the app starts up again. File lives next to app.py.
+_PIDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "active_ffmpeg_pids.json")
+_pids_file_lock = threading.Lock()
+
+def _save_pid(source_id, pid):
+    with _pids_file_lock:
+        try:
+            pids = {}
+            if os.path.exists(_PIDS_FILE):
+                with open(_PIDS_FILE) as f:
+                    pids = json.load(f)
+            pids[str(source_id)] = pid
+            with open(_PIDS_FILE, "w") as f:
+                json.dump(pids, f)
+        except Exception:
+            pass
+
+def _remove_pid(source_id):
+    with _pids_file_lock:
+        try:
+            if not os.path.exists(_PIDS_FILE):
+                return
+            with open(_PIDS_FILE) as f:
+                pids = json.load(f)
+            pids.pop(str(source_id), None)
+            with open(_PIDS_FILE, "w") as f:
+                json.dump(pids, f)
+        except Exception:
+            pass
+
+def _kill_orphaned_processes():
+    """On startup: kill any ffmpeg PIDs saved from the previous app run."""
+    if not os.path.exists(_PIDS_FILE):
+        return
+    try:
+        with open(_PIDS_FILE) as f:
+            pids = json.load(f)
+        for source_id, pid in pids.items():
+            try:
+                os.kill(pid, signal.SIGTERM)
+                logger.info("[STARTUP] Sent SIGTERM to orphaned ffmpeg PID %s (source %s)", pid, source_id)
+            except ProcessLookupError:
+                pass  # already dead
+            except Exception as e:
+                logger.warning("[STARTUP] Could not signal PID %s: %s", pid, e)
+        os.remove(_PIDS_FILE)
+        logger.info("[STARTUP] Orphan PID cleanup done (%d entries)", len(pids))
+    except Exception as e:
+        logger.warning("[STARTUP] PID file cleanup failed: %s", e)
 
 # Sources whose start_recording() is mid-flight (between the recording_lock
 # release and Popen completing). YouTube resolution + ffprobe can take 5-10 s;
@@ -290,6 +343,7 @@ def stop_recording(schedule_data):
         _kill_proc(yt_proc, f"yt-dlp[{source_id}]", timeout=5)
 
         active_recordings.pop(source_id, None)
+        _remove_pid(source_id)
 
 
 # ------------------- YouTube URL helpers -------------------
@@ -980,11 +1034,8 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
               else ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"])
     )
 
-    #cpu recording command
     is_youtube_source = yt_cmd is not None
     is_udp_source = source_url.lower().startswith("udp://")
-    # For pipe ingestion, ffmpeg doesn't talk to the network at all — yt-dlp
-    # does. Only minimal probe flags needed; no reconnect, no rw_timeout.
     if is_youtube_source:
         input_flags = [
             "-fflags", "+discardcorrupt+genpts",
@@ -993,69 +1044,75 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         ]
     else:
         input_flags = get_input_flags_for_url(ingest_url)
-    # For YouTube and UDP, route ffmpeg stderr into a per-source log file so
-    # crash/stall diagnostics are easy to inspect.
     diag_flags = ["-loglevel", "info", "-nostats"] if (is_youtube_source or is_udp_source) else []
-    cmd = [
-        "ffmpeg",
-        "-nostdin",
-        "-y",
-        *diag_flags,
-        *input_flags,
-        "-i", ingest_url,
 
-        # Output 1: hourly MP4 archive — regular (non-fragmented) MP4, moov at end.
-        #
-        # No movflags are set here. ffmpeg writes the mdat body first and appends
-        # the moov atom when the segment closes. This means:
-        #   • No second-pass file rewrite at rotation → no hour-boundary crash.
-        #   • Completed segments are valid, fully-seekable MP4s (moov at end).
-        #   • Modern browsers issue a Range request to fetch moov from the tail
-        #     and then play/seek normally — Flask's send_file supports Range.
-        #   • A background faststart thread (_faststart_worker) converts closed
-        #     segments to moov-at-front shortly after rotation for optimal
-        #     browser first-byte-time (see below).
-        #
-        # Why NOT +faststart inline: ffmpeg's faststart second pass creates a
-        # full-size temp copy of the ≈1 GB closed segment, blocking the muxer
-        # loop. This caused ffmpeg to exit code 1 at every hour boundary,
-        # triggering a supervisor restart and a ~32 s gap in the next segment.
-        #
-        # Why NOT empty_moov (fMP4): empty_moov writes the initial moov once
-        # for the first segment file only. Rotation segments start with bare
-        # moof+mdat — ffprobe reports "moov atom not found" and browsers
-        # cannot play them at all.
-        "-map", "0",
-        "-c:v", "copy",
-        *mp4_audio_flags,
-        *aspect_bsf,
-        "-f", "segment",
-        "-segment_time", "3600",
-        "-segment_atclocktime", "1",
-        "-reset_timestamps", "1",
-        "-segment_format", "mp4",
-        "-strftime", "1",
-        "-strftime_mkdir", "1",
-        "-flush_packets", "1",
-        "%Y%m%d/%H00.mp4",
+    # When both outputs need the same AAC transcode, use the tee muxer so
+    # audio is decoded and encoded only once, then the encoded stream fans out
+    # to both the segment muxer and the HLS muxer. This halves audio-encoder
+    # CPU for sources with MP2/MP3 audio (typically broadcast UDP streams).
+    _AAC_FLAGS = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+    _use_tee = (mp4_audio_flags == _AAC_FLAGS and hls_audio_flags == _AAC_FLAGS)
 
-        # Output 2: live HLS (MPEG-TS, ~1-hour rolling window). Browsers
-        # play this directly via /api/recordings; no per-viewer ffmpeg needed.
-        # Audio is reencoded to AAC because the mpegts muxer needs ADTS
-        # headers (cheap; only the audio is touched).
-        # 1800 segments × 2s ≈ 1 hour DVR-scrubback. Steady-state disk per
-        # source: ~450 MB at 1 Mbps, ~1.8 GB at 4 Mbps (hard cap via
-        # delete_segments).
-        "-map", "0",
-        "-c:v", "copy",
-        *hls_audio_flags,
-        "-f", "hls",
-        "-hls_time", "2",
-        "-hls_list_size", "1800",
-        "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
-        "-hls_segment_filename", "live/seg_%05d.ts",
-        "live/live.m3u8",
-    ]
+    if _use_tee:
+        _seg_opts = (
+            "f=segment:segment_time=3600:segment_atclocktime=1"
+            ":reset_timestamps=1:segment_format=mp4"
+            ":strftime=1:strftime_mkdir=1:flush_packets=1"
+        )
+        _hls_opts = (
+            "f=hls:hls_time=2:hls_list_size=1800"
+            ":hls_flags=delete_segments+omit_endlist+independent_segments+temp_file"
+            ":hls_segment_filename=live/seg_%05d.ts"
+        )
+        cmd = [
+            "ffmpeg", "-nostdin", "-y",
+            *diag_flags, *input_flags,
+            "-i", ingest_url,
+            "-map", "0",
+            "-c:v", "copy",
+            *_AAC_FLAGS,
+            *aspect_bsf,
+            "-f", "tee",
+            f"[{_seg_opts}]%Y%m%d/%H00.mp4|[{_hls_opts}]live/live.m3u8",
+        ]
+    else:
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-y",
+            *diag_flags,
+            *input_flags,
+            "-i", ingest_url,
+
+            # Output 1: hourly MP4 archive — regular (non-fragmented) MP4, moov at end.
+            # ffmpeg writes mdat body first, appends moov when segment closes.
+            # Completed segments are valid seekable MP4s; a background faststart
+            # thread moves moov to front shortly after rotation.
+            "-map", "0",
+            "-c:v", "copy",
+            *mp4_audio_flags,
+            *aspect_bsf,
+            "-f", "segment",
+            "-segment_time", "3600",
+            "-segment_atclocktime", "1",
+            "-reset_timestamps", "1",
+            "-segment_format", "mp4",
+            "-strftime", "1",
+            "-strftime_mkdir", "1",
+            "-flush_packets", "1",
+            "%Y%m%d/%H00.mp4",
+
+            # Output 2: live HLS rolling window (~1 hour of DVR scrubback).
+            "-map", "0",
+            "-c:v", "copy",
+            *hls_audio_flags,
+            "-f", "hls",
+            "-hls_time", "2",
+            "-hls_list_size", "1800",
+            "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
+            "-hls_segment_filename", "live/seg_%05d.ts",
+            "live/live.m3u8",
+        ]
 
     #GPU recording command
     cmd_gpu_rec = [
@@ -1214,6 +1271,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         }
         recording_schedules[source_id] = (schedule_data, multiDay)
 
+    _save_pid(source_id, process.pid)
     update_recording_status_on_schedule_db(
         source_id, "running", "Recording started successfully", pid=process.pid
     )
@@ -1313,6 +1371,24 @@ def time_to_seconds(t):
     if h == 24:  # 24:00:00 → next day
         return SECONDS_IN_DAY
     return h * 3600 + m * 60 + s
+
+def _is_in_active_slot(schedule_slots_json):
+    """Return True if the current time falls within any scheduled slot."""
+    try:
+        schedule = json.loads(schedule_slots_json) if isinstance(schedule_slots_json, str) else schedule_slots_json
+        if not schedule:
+            return False
+        intervals = build_week_intervals(schedule)
+        if not intervals:
+            return False
+        merged = merge_intervals(intervals)
+        if is_full_week(merged):
+            return True
+        now_sec = now_week_seconds()
+        return any(start <= now_sec < end for start, end in merged)
+    except Exception:
+        return False
+
 
 def now_week_seconds():
     now = datetime.now()
@@ -1493,25 +1569,25 @@ def re_schedule_recording(re_schedule_data):
         if source_id not in active_recordings:
             logger.info("[RE-SCHEDULE] Immediate start | source=%s", source_name)
             _clear_restart_state(source_id)
-            with recording_lock:
-                recording_schedules[source_id] = (re_schedule_data, multi_day)
             start_recording(re_schedule_data, multiDay=multi_day)
         else:
-            logger.info("[RE-SCHEDULE] Recording continues | source=%s", source_name)
+            # Source is running within the new slot. Stop the old process and
+            # restart with the updated schedule data so the supervisor and
+            # gap-checker use the correct new slot boundaries.
+            logger.info("[RE-SCHEDULE] Schedule updated — restarting recording | source=%s", source_name)
+            stop_recording(re_schedule_data)
+            _clear_restart_state(source_id)
+            start_recording(re_schedule_data, multiDay=multi_day)
     else:
         # No active slot → ensure stopped
         if source_id in active_recordings:
             logger.info("[RE-SCHEDULE] Outside slots → stopping | source=%s", source_name)
             stop_recording(re_schedule_data)
 
-    # Pre-register in recording_schedules so the gap-checker monitors this source
-    # even if no slot is active at save time. Without this, a missed/misfired cron
-    # at the next slot start leaves the source silent until the same weekday next
-    # week. The gap-checker re-evaluates _should_be_recording_now() at check time,
-    # so the stored multi_day is a harmless placeholder.
+    # Always update recording_schedules with the latest schedule data so the
+    # gap-checker and supervisor use correct slot boundaries after a change.
     with recording_lock:
-        if source_id not in recording_schedules:
-            recording_schedules[source_id] = (re_schedule_data, False)
+        recording_schedules[source_id] = (re_schedule_data, active_interval[1] if active_interval else False)
 
 
 
@@ -1638,10 +1714,17 @@ def schedule_recording(schedule_data, cached_codec=None):
 
 def resume_running_recordings():
     """Load all pending/running schedules and add them to APScheduler. on app startup"""
+    # Kill any ffmpeg processes left over from the previous app run BEFORE
+    # starting new ones. Without this, every restart accumulates orphan
+    # processes writing to the same folders and competing for disk bandwidth.
+    _kill_orphaned_processes()
+    # Live-stream processes (browser player) don't survive app restarts either.
+    _kill_all_live_processes()
+
     execute_db("""
         UPDATE schedules
         SET status = 'error', status_msg = 'App restarted — will auto-recover'
-        WHERE status = 'restarting'
+        WHERE status IN ('running', 'restarting')
     """)
 
     schedules = query_db("""
@@ -1769,19 +1852,25 @@ def api_sources():
         sources = query_db("SELECT * FROM input_sources ORDER BY id")
         for source in sources:
             active_schedules = query_db(
-                "SELECT status, status_msg FROM schedules WHERE source_id = ?",
+                "SELECT status, status_msg, schedule_slots FROM schedules WHERE source_id = ?",
                 (source['id'], )
             )
             if active_schedules:
-                source['current_status'] = active_schedules[0]['status']
-                source['status_msg'] = active_schedules[0]['status_msg']
+                row = active_schedules[0]
+                source['status_msg'] = row['status_msg'] or ''
+                if source['id'] in live_running_ids:
+                    source['current_status'] = 'running'
+                elif row['status'] == 'restarting':
+                    source['current_status'] = 'restarting'
+                else:
+                    # Derive state from whether we are currently inside a slot:
+                    #   inside slot  → should be recording but isn't → error
+                    #   outside slot → slot ended normally / not yet started → completed
+                    in_slot = _is_in_active_slot(row['schedule_slots'])
+                    source['current_status'] = 'error' if in_slot else 'completed'
             else:
-                source['current_status'] = 'Not Scheduled'
+                source['current_status'] = 'not scheduled'
                 source['status_msg'] = ''
-            # Override with live in-memory state — DB can show 'restarting'
-            # while the process is already up, causing a false count mismatch.
-            if source['id'] in live_running_ids:
-                source['current_status'] = 'running'
         return jsonify(sources)
 
     if request.method == "POST":
@@ -3302,6 +3391,50 @@ def _kill_session_live_processes(session_id):
             pass
 
 
+def _kill_all_live_processes():
+    """Kill every tracked live-stream process (called on startup and shutdown)."""
+    with _live_hls_lock:
+        all_procs = [p for procs in _live_hls_processes.values() for p in procs]
+        _live_hls_processes.clear()
+    for p in all_procs:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+    if all_procs:
+        logger.info("[STARTUP] Killed %d leftover live-stream processes", len(all_procs))
+
+
+def _live_process_reaper():
+    """Background thread: kill any live-stream process that exited or has been
+    running for more than 2 hours (browser almost certainly closed)."""
+    MAX_AGE_SEC = 7200
+    while True:
+        time.sleep(60)
+        now = time.time()
+        with _live_hls_lock:
+            for session_id, procs in list(_live_hls_processes.items()):
+                alive = []
+                for p in procs:
+                    if p.poll() is not None:
+                        continue  # already dead
+                    # Check start time via process create time if available
+                    try:
+                        import psutil as _ps
+                        age = now - _ps.Process(p.pid).create_time()
+                        if age > MAX_AGE_SEC:
+                            p.terminate()
+                            logger.info("[REAPER] Killed stale live-stream PID %d (age %.0fs)", p.pid, age)
+                            continue
+                    except Exception:
+                        pass
+                    alive.append(p)
+                if alive:
+                    _live_hls_processes[session_id] = alive
+                else:
+                    _live_hls_processes.pop(session_id, None)
+
+
 def _register_live_process(session_id, proc):
     with _live_hls_lock:
         _live_hls_processes.setdefault(session_id, []).append(proc)
@@ -4150,41 +4283,32 @@ def system_stats():
         live_running_ids = set(active_recordings.keys())
     running_count = len(live_running_ids)
 
-    # Fetch the best active status per source (running > restarting > error).
-    # GROUP BY source_id prevents duplicate rows from multi-slot schedules.
-    active_status_rows = query_db("""
-        SELECT
-            i.name,
-            s.source_id,
-            s.status,
-            s.status_msg
-        FROM schedules s
-        JOIN input_sources i ON s.source_id = i.id
-        WHERE s.status IN ('running', 'restarting', 'error')
-        GROUP BY s.source_id
-        ORDER BY s.status, i.name
+    # One query: all sources joined with their schedule row (if any).
+    all_sources_raw = query_db("""
+        SELECT i.id, i.name, s.status AS db_status, s.status_msg, s.schedule_slots
+        FROM input_sources i
+        LEFT JOIN schedules s ON s.source_id = i.id
+        ORDER BY i.name
     """)
-    active_by_id = {r['source_id']: r for r in active_status_rows}
 
-    # All sources — merge DB status with live in-memory state.
-    all_sources_raw = query_db(
-        "SELECT id, name FROM input_sources ORDER BY name"
-    )
     all_sources = []
     for src in all_sources_raw:
         sid = src['id']
         if sid in live_running_ids:
             status, msg = 'running', ''
-        elif sid in active_by_id:
-            row = active_by_id[sid]
-            status, msg = row['status'], row['status_msg'] or ''
+        elif src['schedule_slots'] is None:
+            status, msg = 'not scheduled', ''
+        elif (src['db_status'] or '') == 'restarting':
+            status, msg = 'restarting', src['status_msg'] or ''
         else:
-            status, msg = 'idle', ''
+            in_slot = _is_in_active_slot(src['schedule_slots'])
+            status = 'error' if in_slot else 'completed'
+            msg = src['status_msg'] or ''
         all_sources.append({'name': src['name'], 'status': status, 'status_msg': msg})
 
     error_count     = sum(1 for s in all_sources if s['status'] == 'error')
     restart_count   = sum(1 for s in all_sources if s['status'] == 'restarting')
-    idle_count      = sum(1 for s in all_sources if s['status'] == 'idle')
+    completed_count = sum(1 for s in all_sources if s['status'] == 'completed')
 
     return jsonify({
         "cpu": cpu,
@@ -4198,7 +4322,7 @@ def system_stats():
             "running":     running_count,
             "restarting":  restart_count,
             "error":       error_count,
-            "idle":        idle_count,
+            "completed":   completed_count,
             "total":       len(all_sources),
             "total_active": running_count + error_count + restart_count,
         },
@@ -4240,6 +4364,7 @@ if __name__ == "__main__":
     threading.Thread(target=_faststart_worker, daemon=True, name="faststart-worker").start()
 
     threading.Thread(target=_live_h264_reaper, daemon=True, name="live-h264-reaper").start()
+    threading.Thread(target=_live_process_reaper, daemon=True, name="live-hls-reaper").start()
 
     logger.info(" Starting Flask app on http://0.0.0.0:5000")
     try:

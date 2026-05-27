@@ -561,13 +561,20 @@ select option { background: var(--surface-3); color: var(--text-1); }
    ================================================================ */
 .video-container {
   position: relative;
-  aspect-ratio: 16 / 9;
   width: 100%;
   background: #000;
   border-radius: var(--radius);
   overflow: hidden;
 }
-.video-js { height: 100% !important; width: 100% !important; object-fit: contain; }
+
+/* Video.js fluid mode drives height via a 16:9 padding box it injects.
+   Lock the inner <video> to fill that box while keeping content contained. */
+.video-container .video-js {
+  width: 100% !important;
+}
+.video-container .video-js video {
+  object-fit: contain;
+}
 
 .control-panel { text-align: center; background: var(--surface); border-top: 1px solid var(--border); }
 

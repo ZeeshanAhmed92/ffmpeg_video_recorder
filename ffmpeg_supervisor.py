@@ -10,7 +10,6 @@ Changes from previous version:
 
 from __future__ import annotations
 
-import glob
 import os
 import subprocess
 import time
@@ -63,28 +62,21 @@ def _is_output_stalled(output_dir: str, info: dict) -> bool:
     STALL_KILL_SEC seconds. Used to detect silent stream death (UDP/RTSP)
     where ffmpeg keeps running but isn't producing output.
 
-    Only segments newer than this ffmpeg run's `started_at` count — stale
-    .ts files from a previous run would otherwise make us kill the new
-    ffmpeg in its first poll-cycle of startup."""
-    live_dir = os.path.join(output_dir, "live")
+    Uses the live.m3u8 playlist mtime as the liveness signal — ffmpeg rewrites
+    the playlist on every new segment, so one stat() call is enough. This
+    avoids globbing up to 1800 .ts files per source per poll cycle."""
+    m3u8 = os.path.join(output_dir, "live", "live.m3u8")
     now = time.time()
     started_at = info.get("started_at", now)
     try:
-        segs = glob.glob(os.path.join(live_dir, "seg_*.ts"))
+        mt = os.path.getmtime(m3u8)
     except OSError:
-        return False
-    fresh_mtimes = []
-    for p in segs:
-        try:
-            mt = os.path.getmtime(p)
-        except OSError:
-            continue
-        if mt > started_at:
-            fresh_mtimes.append(mt)
-    if fresh_mtimes:
-        return (now - max(fresh_mtimes)) > STALL_KILL_SEC
-    # No segments from THIS run yet — give ffmpeg startup grace.
-    return (now - started_at) > STALL_KILL_SEC
+        # Playlist not created yet — give ffmpeg startup grace.
+        return (now - started_at) > STALL_KILL_SEC
+    if mt <= started_at:
+        # Playlist predates this run (stale from previous ffmpeg) — grace period.
+        return (now - started_at) > STALL_KILL_SEC
+    return (now - mt) > STALL_KILL_SEC
 
 
 def _backoff_delay(attempt: int) -> float:
@@ -330,7 +322,7 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
         g.start()
     """
     while True:
-        time.sleep(0.5)
+        time.sleep(2)
 
         for source_id, info in list(active_recordings.items()):
             proc       = info["process"]
@@ -376,6 +368,12 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
 
             with recording_lock:
                 active_recordings.pop(source_id, None)
+
+            try:
+                from app import _remove_pid
+                _remove_pid(source_id)
+            except Exception:
+                pass
 
             # exit 0 or 255 (SIGTERM from stop_recording) = intentional stop
             if exit_code in (0, -15, 255):

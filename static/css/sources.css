@@ -9,29 +9,29 @@
   box-shadow: 0 1px 3px rgba(0,0,0,0.2);
 }
 
-.status-badge.pending {
-  background-color: #f59e0b;     /* orange */
-}
-
 .status-badge.running {
-  background-color: #10b981;     /* green */
+  background-color: #10b981;
 }
 
-.status-badge.expired {
-  background-color: #d97706;     /* darker amber/yellow */
+.status-badge.completed {
+  background-color: #0e7490;     /* teal — slot ended, waiting for next */
+}
+
+.status-badge.restarting {
+  background-color: #d97706;     /* amber — crashed, supervisor retrying */
 }
 
 .status-badge.error {
-  background-color: #ef4444;     /* red */
+  background-color: #ef4444;
 }
 
 .status-badge.not-scheduled {
-  background-color: #374151;     /* dark gray / almost black */
+  background-color: #374151;
 }
 
-.status-badge.unknown {
-  background-color: #8b5cf6;     /* purple */
-}
+.status-badge.pending { background-color: #f59e0b; }
+.status-badge.expired { background-color: #d97706; }
+.status-badge.unknown { background-color: #8b5cf6; }
 
 /* Optional: hover effect */
 .status-badge:hover {
@@ -53,17 +53,11 @@
   display: inline-block;
 }
 
-.dot-yellow {
-  background-color: #facc15; /* yellow */
-}
-
-.dot-green {
-  background-color: #22c55e; /* green */
-}
-
-.dot-red {
-  background-color: #ef4444; /* red */
-}
+.dot-green  { background-color: #22c55e; }   /* running */
+.dot-teal   { background-color: #0e7490; }   /* completed */
+.dot-yellow { background-color: #facc15; }   /* restarting */
+.dot-red    { background-color: #ef4444; }   /* error */
+.dot-gray   { background-color: #4b5563; }   /* not scheduled */
 /* keep filter items aligned */
 .source-list-header {
   display: flex;

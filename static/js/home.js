@@ -60,9 +60,9 @@ async function loadHome() {
             <div class="src-stat-val" id="src-error">--</div>
             <div class="src-stat-label"><i class="fa-solid fa-circle-exclamation"></i> Error</div>
           </div>
-          <div class="src-stat-cell idle">
-            <div class="src-stat-val" id="src-idle">--</div>
-            <div class="src-stat-label"><i class="fa-solid fa-circle-pause"></i> Idle</div>
+          <div class="src-stat-cell completed">
+            <div class="src-stat-val" id="src-completed">--</div>
+            <div class="src-stat-label"><i class="fa-solid fa-circle-check"></i> Completed</div>
           </div>
         </div>
       </div>
@@ -174,12 +174,13 @@ function handleDashboardRefresh() {
 
 /* ---------- Status config ---------- */
 const STATUS_CFG = {
-  running:    { label: 'Recording',   icon: 'fa-solid fa-circle-play',        cls: 'running',    tip: 'Recording normally' },
-  restarting: { label: 'Restarting',  icon: 'fa-solid fa-rotate',             cls: 'restarting', tip: 'Restarting after crash' },
-  error:      { label: 'Error',       icon: 'fa-solid fa-circle-exclamation', cls: 'error',      tip: 'Recording failed' },
-  idle:       { label: 'Not Active',  icon: 'fa-regular fa-circle-pause',     cls: 'idle',       tip: 'No active schedule slot' },
+  running:       { label: 'Recording',    icon: 'fa-solid fa-circle-play',        cls: 'running',       tip: 'Recording normally' },
+  restarting:    { label: 'Restarting',   icon: 'fa-solid fa-rotate',             cls: 'restarting',    tip: 'Restarting after crash' },
+  error:         { label: 'Error',        icon: 'fa-solid fa-circle-exclamation', cls: 'error',         tip: 'Should be recording but failed' },
+  completed:     { label: 'Completed',    icon: 'fa-solid fa-circle-check',       cls: 'completed',     tip: 'Outside scheduled slot' },
+  'not scheduled': { label: 'No Schedule', icon: 'fa-regular fa-circle',          cls: 'not-scheduled', tip: 'No schedule configured' },
 };
-const STATUS_ORDER = ['running', 'restarting', 'error', 'idle'];
+const STATUS_ORDER = ['running', 'restarting', 'error', 'completed', 'not scheduled'];
 
 
 /* ---------- Dashboard Update ---------- */
@@ -259,12 +260,12 @@ async function updateDashboard() {
     }
 
     // ── Sources card ──────────────────────────────────────────────────────
-    const idle = summary.idle || 0;
+    const completed = summary.completed || 0;
     const setTxt = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
-    setTxt('src-total',   total);
-    setTxt('src-running', running);
-    setTxt('src-error',   errors);
-    setTxt('src-idle',    idle);
+    setTxt('src-total',     total);
+    setTxt('src-running',   running);
+    setTxt('src-error',     errors);
+    setTxt('src-completed', completed);
 
     // ── Right Sidebar ─────────────────────────────────────────────────────
     _renderSidebar(allSources, summary);
@@ -279,6 +280,7 @@ function _renderSidebar(allSources, summary) {
   const running    = summary.running    || 0;
   const errors     = summary.error      || 0;
   const restarting = summary.restarting || 0;
+  const completed  = summary.completed  || 0;
   const total      = summary.total      || allSources.length;
 
   // Header with summary chips
@@ -291,6 +293,7 @@ function _renderSidebar(allSources, summary) {
       ${running    ? `<span class="sb-chip running"><i class="fa-solid fa-circle-play"></i> ${running}</span>` : ''}
       ${restarting ? `<span class="sb-chip restarting"><i class="fa-solid fa-rotate"></i> ${restarting}</span>` : ''}
       ${errors     ? `<span class="sb-chip error"><i class="fa-solid fa-circle-exclamation"></i> ${errors}</span>` : ''}
+      ${completed  ? `<span class="sb-chip completed"><i class="fa-solid fa-circle-check"></i> ${completed}</span>` : ''}
     </div>
   `;
 
@@ -304,7 +307,7 @@ function _renderSidebar(allSources, summary) {
   const grouped = {};
   STATUS_ORDER.forEach(k => { grouped[k] = []; });
   allSources.forEach(s => {
-    const key = STATUS_ORDER.includes(s.status) ? s.status : 'idle';
+    const key = STATUS_ORDER.includes(s.status) ? s.status : 'not scheduled';
     grouped[key].push(s);
   });
 

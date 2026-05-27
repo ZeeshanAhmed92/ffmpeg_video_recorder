@@ -23,9 +23,11 @@ async function loadSources() {
         <h4 class="headerWhite">Filter:</h4>
         <select id="statusFilter" onchange="filterSources()">
           <option value="all">All</option>
-          <option value="dot-green">Recording</option>
-          <option value="dot-red">Not Recording</option>
-          <option value="dot-yellow">Error Recording</option>
+          <option value="dot-green">Running</option>
+          <option value="dot-teal">Completed</option>
+          <option value="dot-yellow">Restarting</option>
+          <option value="dot-red">Error</option>
+          <option value="dot-gray">Not Scheduled</option>
         </select>
       </div>
     </div>
@@ -82,33 +84,36 @@ async function deleteSource(id) {
   loadSources();
 }
 
-// Helper to determine status class
 function getStatusClass(status) {
-  const statusLower = (status || '').toLowerCase();
-  if (statusLower.includes('pending')) return 'pending';
-  if (statusLower.includes('running')) return 'running';
-  if (statusLower.includes('expired')) return 'expired';
-  if (statusLower.includes('error'))   return 'error';
-  if (statusLower === 'not scheduled' || statusLower.includes('not sheduled')) return 'not-scheduled';
-  return 'unknown'; // fallback for any other status
+  switch ((status || '').toLowerCase()) {
+    case 'running':       return 'running';
+    case 'completed':     return 'completed';
+    case 'restarting':    return 'restarting';
+    case 'error':         return 'error';
+    case 'not scheduled': return 'not-scheduled';
+    default:              return 'unknown';
+  }
+}
+
+function getDotClass(status) {
+  switch ((status || '').toLowerCase()) {
+    case 'running':       return 'dot-green';
+    case 'completed':     return 'dot-teal';
+    case 'restarting':    return 'dot-yellow';
+    case 'error':         return 'dot-red';
+    default:              return 'dot-gray';
+  }
 }
 
 function isStuckError(status, msg) {
-  const s = (status || '').toLowerCase();
-  const m = (msg   || '').toLowerCase();
-  return s === 'error' && (m.includes('max_restart') || m.includes('crashed') || m.includes('auto-restart disabled'));
+  const m = (msg || '').toLowerCase();
+  return (status || '').toLowerCase() === 'error' &&
+    (m.includes('max_restart') || m.includes('crashed') || m.includes('auto-restart disabled'));
 }
 
 async function resetSourceErrors(id) {
   await fetch(`/api/sources/${id}/reset_errors`, { method: 'POST' });
   loadSources();
-}
-
-function getDotClass(status) {
-  const s = (status || '').toLowerCase();
-  if (s.includes('not scheduled') || s.includes('not sheduled')) return 'dot-red';
-  if (s.includes('running')) return 'dot-green';
-  return 'dot-yellow';
 }
 
 function filterSources() {

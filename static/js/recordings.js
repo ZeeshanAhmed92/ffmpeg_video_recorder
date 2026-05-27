@@ -127,7 +127,7 @@ window.skip_duration = skipDuration;
   const container = document.getElementById('content');
   container.innerHTML = `
     <div class="video-container">
-      <video id="video-player" class="video-js vjs-theme-fantasy" controls preload="auto" width="100%" height="auto" data-setup='{"playbackRates": [0.5, 1, 1.5, 2]}'>
+      <video id="video-player" class="video-js vjs-theme-fantasy" controls preload="auto" data-setup='{"playbackRates": [0.5, 1, 1.5, 2]}'>
         <p class="vjs-no-js">To view this video, enable JavaScript and consider upgrading to a web browser that supports HTML5 video.</p>
       </video>
     </div>
@@ -147,7 +147,8 @@ window.skip_duration = skipDuration;
   // the playhead to the live edge — otherwise our user-initiated seek-back
   // on a live HLS source gets immediately yanked forward.
   const player = videojs('video-player', {
-    fluid: false,
+    fluid: true,
+    aspectRatio: '16:9',
     liveui: true,
     liveTracker: {
       trackingThreshold: Infinity,
