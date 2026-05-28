@@ -1,12 +1,19 @@
 .status-badge {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 6px 12px;
   border-radius: 4px;
-  color: white;
+  color: #fff;
   text-align: center;
   min-width: 100px;
   white-space: nowrap;
   box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+  font-size: 12px;
+  font-weight: 600;
+}
+.status-badge i {
+  color: #fff !important;
 }
 
 .status-badge.running {

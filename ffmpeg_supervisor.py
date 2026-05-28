@@ -11,6 +11,7 @@ Changes from previous version:
 from __future__ import annotations
 
 import os
+import glob
 import subprocess
 import time
 import threading
@@ -52,29 +53,52 @@ def _is_udp_source(schedule_data: dict) -> bool:
 
 # Mtime-stall watchdog: a UDP source going dark no longer kills ffmpeg via
 # -timeout (we dropped that flag), so the supervisor watches the live HLS
-# folder's segment mtimes as a liveness signal. HLS writes a new .ts every
-# ~2 s, so 25 s of no new file = stream is gone, restart it.
+# folder's write activity as a liveness signal. With 600s HLS segments,
+# live.m3u8 only updates every 10 minutes, so we primarily watch the in-progress
+# seg_*.ts.tmp file — ffmpeg writes to it continuously as stream data arrives.
 STALL_KILL_SEC      = 25
 
 
 def _is_output_stalled(output_dir: str, info: dict) -> bool:
-    """True if the live HLS output folder hasn't seen a new segment in
-    STALL_KILL_SEC seconds. Used to detect silent stream death (UDP/RTSP)
-    where ffmpeg keeps running but isn't producing output.
+    """True if ffmpeg has stopped writing live output for STALL_KILL_SEC seconds.
 
-    Uses the live.m3u8 playlist mtime as the liveness signal — ffmpeg rewrites
-    the playlist on every new segment, so one stat() call is enough. This
-    avoids globbing up to 1800 .ts files per source per poll cycle."""
-    m3u8 = os.path.join(output_dir, "live", "live.m3u8")
+    Primary signal: seg_*.ts.tmp (in-progress segment) — mtime updates every
+    write as stream data arrives, regardless of segment duration.
+    Secondary signal: seg_*.ts files directly — covers cases where the snap
+    ffmpeg ignores the +temp_file flag and writes straight to .ts.
+    Fallback: live.m3u8 — updated when a segment completes."""
+    live_dir = os.path.join(output_dir, "live")
     now = time.time()
     started_at = info.get("started_at", now)
+
+    # Check in-progress .tmp segment (most responsive signal).
+    try:
+        tmps = glob.glob(os.path.join(live_dir, "seg_*.ts.tmp"))
+        if tmps:
+            tmp_mt = max(os.path.getmtime(f) for f in tmps)
+            if tmp_mt > started_at:
+                return (now - tmp_mt) > STALL_KILL_SEC
+    except OSError:
+        pass
+
+    # Check .ts segment files directly (snap ffmpeg writes straight to .ts
+    # without creating a .tmp, so mtime on the active segment is the liveness signal).
+    try:
+        segs = glob.glob(os.path.join(live_dir, "seg_*.ts"))
+        if segs:
+            seg_mt = max(os.path.getmtime(f) for f in segs)
+            if seg_mt > started_at:
+                return (now - seg_mt) > STALL_KILL_SEC
+    except OSError:
+        pass
+
+    # Fall back to m3u8 playlist mtime (updated on each segment completion).
+    m3u8 = os.path.join(live_dir, "live.m3u8")
     try:
         mt = os.path.getmtime(m3u8)
     except OSError:
-        # Playlist not created yet — give ffmpeg startup grace.
         return (now - started_at) > STALL_KILL_SEC
     if mt <= started_at:
-        # Playlist predates this run (stale from previous ffmpeg) — grace period.
         return (now - started_at) > STALL_KILL_SEC
     return (now - mt) > STALL_KILL_SEC
 

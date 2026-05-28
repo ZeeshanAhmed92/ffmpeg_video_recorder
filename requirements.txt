@@ -7,3 +7,6 @@ yt-dlp
 # Requires: sudo apt install -y libsecret-1-0 libffi-dev libssl-dev build-essential
 secretstorage
 yt-dlp-ejs
+
+# System dependency (not a Python package) — install via apt:
+# sudo apt install -y ffmpeg

@@ -719,13 +719,13 @@ def _detect_audio_from_segments(live_folder, source_folder=None):
 
 
 def get_aspect_ratio_bsf(codec):
-    """Return correct aspect ratio bitstream filter args based on codec"""
+    """Return aspect ratio flags: BSF for stream metadata + -aspect for container DAR."""
     if codec == 'h264':
-        return ["-bsf:v", "h264_metadata=sample_aspect_ratio=16/9"]
+        return ["-bsf:v", "h264_metadata=sample_aspect_ratio=16/9", "-aspect", "16:9"]
     elif codec == 'mpeg2video':
-        return ["-bsf:v", "mpeg2_metadata=display_aspect_ratio=16/9"]
+        return ["-bsf:v", "mpeg2_metadata=display_aspect_ratio=16/9", "-aspect", "16:9"]
     else:
-        return []  # hevc or unknown — skip
+        return ["-aspect", "16:9"]
 
 
 def get_input_flags_for_url(url):
@@ -747,7 +747,7 @@ def get_input_flags_for_url(url):
 
     common = [
         "-fflags", "+discardcorrupt+genpts",
-        "-analyzeduration", "2000000",
+        "-analyzeduration", "1000000",
         "-probesize", "1000000",
     ]
 
@@ -771,16 +771,10 @@ def get_input_flags_for_url(url):
         ]
     if scheme == "udp":
         # No -timeout: UDP silence ≠ dead source.
-        # Larger analyzeduration/probesize than the default common block: some
-        # MPEG-TS UDP streams carry MP3 audio with 0-channel/0-sample-rate PMT
-        # entries. The MP3 decoder needs to read actual bitstream frames to fill
-        # in those params; 2s/1 MB is often not enough and ffmpeg reports
-        # "time_base=1/0" when configuring the AAC encoder's filter graph.
-        # 10s/5 MB gives ffmpeg time to decode a few MP3 frames first.
         return [
             "-fflags", "+discardcorrupt+genpts",
-            "-analyzeduration", "10000000",
-            "-probesize", "5000000",
+            "-analyzeduration", "1000000",
+            "-probesize", "1000000",
         ]
     # Unknown protocol → preserve old behavior (bounded I/O timeout).
     return ["-timeout", "15000000", *common]
@@ -958,9 +952,9 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         else:
             logger.info("YouTube: no cookies configured — anonymous extraction")
         ingest_url = "pipe:0"
-        aspect_bsf = []  # YouTube streams are already correctly tagged
+        aspect_bsf = ["-aspect", "16:9"]
         audio_codec = None
-        mp4_audio_flags = ["-c:a", "copy"]
+        mp4_audio_flags = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1"]
     else:
         ingest_url = source_url
         is_udp = source_url.lower().startswith("udp://")
@@ -1009,29 +1003,18 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             audio_codec = detect_audio_codec(source_url)
         aspect_bsf = get_aspect_ratio_bsf(codec)
         # audio_codec is None → no usable audio (broken PMT or no audio stream);
-        # use -an so ffmpeg doesn't crash trying to set up a filter graph for a
-        # stream with sample_rate=0.
-        # UDP sources always transcode to AAC regardless of input codec: broadcast
-        # MPEG-TS commonly carries MP2 or MP3, neither of which is reliably valid
-        # in the MP4 container for browser playback.
-        # MP3 from non-UDP sources → same AAC transcode (PMT often lacks frame
-        # size info, causing "sample rate not set" errors when copied into MP4).
-        # Anything else (AAC, AC-3) from non-UDP → copy (already MP4-compatible).
+        # use -an so ffmpeg doesn't crash on a filter graph with sample_rate=0.
+        # All other codecs (MP2, MP3, AAC, AC-3) → transcode to AAC mono 48kHz
+        # for guaranteed browser compatibility in both MP4 and HLS containers.
         if audio_codec is None:
             mp4_audio_flags = ["-an"]
-        elif audio_codec in ("mp3", "mp2") or (is_udp and audio_codec != "aac"):
-            mp4_audio_flags = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
         else:
-            mp4_audio_flags = ["-c:a", "copy"]
+            mp4_audio_flags = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1"]
 
-    # HLS output always transcodes audio to AAC (mpegts muxer needs ADTS headers).
-    # Only disable audio when the source has NO valid audio (broken PMT, no
-    # audio packets). YouTube pipe sources always have valid audio even though
-    # audio_codec=None there — yt_cmd being set is the YouTube discriminator.
+    # HLS audio: always AAC mono 48kHz. Disable only when source has no valid audio.
     hls_audio_flags = (
         ["-an"] if (audio_codec is None and yt_cmd is None)
-        else (["-c:a", "copy"] if audio_codec == "aac"
-              else ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"])
+        else ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1"]
     )
 
     is_youtube_source = yt_cmd is not None
@@ -1039,7 +1022,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
     if is_youtube_source:
         input_flags = [
             "-fflags", "+discardcorrupt+genpts",
-            "-analyzeduration", "2000000",
+            "-analyzeduration", "1000000",
             "-probesize", "1000000",
         ]
     else:
@@ -1048,21 +1031,20 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
 
     # When both outputs need the same AAC transcode, use the tee muxer so
     # audio is decoded and encoded only once, then the encoded stream fans out
-    # to both the segment muxer and the HLS muxer. This halves audio-encoder
-    # CPU for sources with MP2/MP3 audio (typically broadcast UDP streams).
-    _AAC_FLAGS = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+    # to both the segment muxer and the HLS muxer.
+    _AAC_FLAGS = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1"]
     _use_tee = (mp4_audio_flags == _AAC_FLAGS and hls_audio_flags == _AAC_FLAGS)
 
     if _use_tee:
         _seg_opts = (
             "f=segment:segment_time=3600:segment_atclocktime=1"
             ":reset_timestamps=1:segment_format=mp4"
-            ":strftime=1:strftime_mkdir=1:flush_packets=1"
+            ":strftime=1"
         )
         _hls_opts = (
-            "f=hls:hls_time=2:hls_list_size=1800"
+            "f=hls:hls_time=600:hls_list_size=6"
             ":hls_flags=delete_segments+omit_endlist+independent_segments+temp_file"
-            ":hls_segment_filename=live/seg_%05d.ts"
+            f":hls_segment_filename={source_folder}/live/seg_%05d.ts"
         )
         cmd = [
             "ffmpeg", "-nostdin", "-y",
@@ -1073,7 +1055,7 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             *_AAC_FLAGS,
             *aspect_bsf,
             "-f", "tee",
-            f"[{_seg_opts}]%Y%m%d/%H00.mp4|[{_hls_opts}]live/live.m3u8",
+            f"[{_seg_opts}]{source_folder}/%Y%m%d/%H00.mp4|[{_hls_opts}]{source_folder}/live/live.m3u8",
         ]
     else:
         cmd = [
@@ -1100,18 +1082,19 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             "-strftime", "1",
             "-strftime_mkdir", "1",
             "-flush_packets", "1",
-            "%Y%m%d/%H00.mp4",
+            f"{source_folder}/%Y%m%d/%H00.mp4",
 
-            # Output 2: live HLS rolling window (~1 hour of DVR scrubback).
+            # Output 2: live HLS rolling window.
             "-map", "0",
             "-c:v", "copy",
             *hls_audio_flags,
+            *aspect_bsf,
             "-f", "hls",
-            "-hls_time", "2",
-            "-hls_list_size", "1800",
+            "-hls_time", "600",
+            "-hls_list_size", "6",
             "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
-            "-hls_segment_filename", "live/seg_%05d.ts",
-            "live/live.m3u8",
+            "-hls_segment_filename", f"{source_folder}/live/seg_%05d.ts",
+            f"{source_folder}/live/live.m3u8",
         ]
 
     #GPU recording command
@@ -1612,6 +1595,11 @@ def schedule_recording(schedule_data, cached_codec=None):
     if is_full_week(merged):
         logger.info("[SCHEDULER] 24x7 recording started | source=%s", schedule_data["source_name"])
         _clear_restart_state(source_id)
+        # Always register in recording_schedules BEFORE starting so the gap-checker
+        # monitors this source even if start_recording fails (e.g. stream unavailable
+        # at startup). Without this, a failed 24/7 start is never retried.
+        with recording_lock:
+            recording_schedules[source_id] = (schedule_data, True)
         start_recording(schedule_data, multiDay=True, cached_codec=cached_codec)
         return
 

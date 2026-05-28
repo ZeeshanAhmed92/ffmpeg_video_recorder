@@ -51,6 +51,7 @@ async function loadSources() {
             <td>
               <span class="status-badge ${getStatusClass(s.current_status)}"
                     title="${s.status_msg || 'No message'}">
+                <i class="${getStatusIcon(s.current_status)}"></i>
                 ${s.current_status}
               </span>
             </td>
@@ -82,6 +83,17 @@ async function addSource() {
 async function deleteSource(id) {
   await fetch('/api/sources?id=' + id, {method: 'DELETE'});
   loadSources();
+}
+
+function getStatusIcon(status) {
+  switch ((status || '').toLowerCase()) {
+    case 'running':       return 'fa-solid fa-person-running';
+    case 'completed':     return 'fa-solid fa-circle-check';
+    case 'restarting':    return 'fa-solid fa-rotate fa-spin';
+    case 'error':         return 'fa-solid fa-triangle-exclamation';
+    case 'not scheduled': return 'fa-regular fa-clock';
+    default:              return 'fa-solid fa-circle-question';
+  }
 }
 
 function getStatusClass(status) {

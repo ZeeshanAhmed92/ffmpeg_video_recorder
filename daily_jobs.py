@@ -45,6 +45,35 @@ def cleanup_old_playlists(base_folder):
                 logger.warning(f"Could not remove playlist {fpath}: {e}")
 
 
+def delete_old_recordings(base_folder, keep_days=1):
+    """Delete date folders older than keep_days across all sources.
+    keep_days=1 means keep only today (and any partial yesterday that
+    rolled over at midnight). This prevents unbounded accumulation."""
+    cutoff = datetime.now() - timedelta(days=keep_days)
+    deleted = 0
+    for source in os.listdir(base_folder):
+        source_path = os.path.join(base_folder, source)
+        if not os.path.isdir(source_path) or source == "live":
+            continue
+        for d in os.listdir(source_path):
+            folder_path = os.path.join(source_path, d)
+            if not os.path.isdir(folder_path):
+                continue
+            try:
+                folder_date = datetime.strptime(d, "%Y%m%d")
+            except ValueError:
+                continue
+            if folder_date < cutoff:
+                try:
+                    shutil.rmtree(folder_path)
+                    logger.info(f"[OLD RECORDING DELETED] {folder_path}")
+                    deleted += 1
+                except Exception as e:
+                    logger.error(f"Failed to delete {folder_path}: {e}")
+    if deleted:
+        logger.info(f"Deleted {deleted} old recording folder(s) (keep_days={keep_days})")
+
+
 def recycle_until_disk_ok(base_folder, max_percent=85):
     logger.info("=== DISK-BASED RECORDING RECYCLE STARTED ===")
 
@@ -168,9 +197,11 @@ def daily_job():
                 except Exception as e:
                     logger.warning(f"Could not delete {folder}: {e}")
 
-    # === Part 3 Recycle recording ts file old date ==
-    recycle_thr =  85
-    recycle_until_disk_ok(base_folder, recycle_thr)
+    # === Part 3: Delete recordings older than 1 day (no accumulation) ===
+    delete_old_recordings(base_folder, keep_days=1)
+
+    # === Part 4: Emergency disk recycle if still above 85% ===
+    recycle_until_disk_ok(base_folder, max_percent=85)
     cleanup_old_playlists(base_folder)
 
 
