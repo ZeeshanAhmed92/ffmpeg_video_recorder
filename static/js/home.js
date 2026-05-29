@@ -45,27 +45,6 @@ async function loadHome() {
         <p class="note" id="rec-note">Loading…</p>
       </div>
 
-      <div class="dash-card" id="sources-card">
-        <h4><i class="fa-solid fa-satellite-dish"></i> Sources</h4>
-        <div class="sources-stat-grid" id="sources-stat-grid">
-          <div class="src-stat-cell">
-            <div class="src-stat-val" id="src-total">--</div>
-            <div class="src-stat-label">Total</div>
-          </div>
-          <div class="src-stat-cell running">
-            <div class="src-stat-val" id="src-running">--</div>
-            <div class="src-stat-label"><i class="fa-solid fa-circle-play"></i> Recording</div>
-          </div>
-          <div class="src-stat-cell error">
-            <div class="src-stat-val" id="src-error">--</div>
-            <div class="src-stat-label"><i class="fa-solid fa-circle-exclamation"></i> Error</div>
-          </div>
-          <div class="src-stat-cell completed">
-            <div class="src-stat-val" id="src-completed">--</div>
-            <div class="src-stat-label"><i class="fa-solid fa-circle-check"></i> Completed</div>
-          </div>
-        </div>
-      </div>
 
       <div class="dash-card" id="disk-card">
         <h4><i class="fa-solid fa-hard-drive"></i> Storage</h4>
@@ -234,16 +213,15 @@ async function updateDashboard() {
     const recNote = document.getElementById("rec-note");
     const pills   = document.getElementById("rec-status-pills");
 
+    const completed = summary.completed || 0;
+
     if (running === 0 && errors === 0 && restarting === 0) {
       bigStat.innerHTML = '<i class="fa-regular fa-circle-pause rec-card-icon idle"></i> Idle';
       bigStat.className = "big-stat status-idle";
       recNote.textContent = "No active recordings";
     } else {
-      const icon = errors > 0
-        ? '<i class="fa-solid fa-circle-exclamation rec-card-icon error"></i>'
-        : '<i class="fa-solid fa-circle-play rec-card-icon running"></i>';
-      bigStat.innerHTML = icon + running;
-      bigStat.className = "big-stat " + (errors > 0 ? "status-error" : "status-active");
+      bigStat.innerHTML = total;
+      bigStat.className = "big-stat status-active";
       const parts = [`${total} total`];
       if (restarting) parts.push(`${restarting} restarting`);
       if (errors)     parts.push(`${errors} error`);
@@ -256,16 +234,9 @@ async function updateDashboard() {
       if (running)    pillsHtml += `<span class="status-pill running"><i class="fa-solid fa-circle-play"></i> ${running} Recording</span>`;
       if (restarting) pillsHtml += `<span class="status-pill restarting"><i class="fa-solid fa-rotate"></i> ${restarting} Restarting</span>`;
       if (errors)     pillsHtml += `<span class="status-pill error"><i class="fa-solid fa-circle-exclamation"></i> ${errors} Error</span>`;
+      if (completed)  pillsHtml += `<span class="status-pill completed"><i class="fa-solid fa-circle-check"></i> ${completed} Completed</span>`;
       pills.innerHTML = pillsHtml;
     }
-
-    // ── Sources card ──────────────────────────────────────────────────────
-    const completed = summary.completed || 0;
-    const setTxt = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
-    setTxt('src-total',     total);
-    setTxt('src-running',   running);
-    setTxt('src-error',     errors);
-    setTxt('src-completed', completed);
 
     // ── Right Sidebar ─────────────────────────────────────────────────────
     _renderSidebar(allSources, summary);

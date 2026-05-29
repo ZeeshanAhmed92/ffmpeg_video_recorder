@@ -346,7 +346,7 @@ def ffmpeg_supervisor(active_recordings, recording_schedules, recording_lock,
         g.start()
     """
     while True:
-        time.sleep(2)
+        time.sleep(5)
 
         for source_id, info in list(active_recordings.items()):
             proc       = info["process"]

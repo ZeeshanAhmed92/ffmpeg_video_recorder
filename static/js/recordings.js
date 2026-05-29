@@ -1543,51 +1543,49 @@ async function downloadTrim(idx) {
 }*/
 async function downloadTrim(idx) {
   const clip = trimClips[idx];
-  if (!clip) return;
+  if (!clip) { console.warn('downloadTrim: no clip at idx', idx); return; }
 
-  const btn = document.querySelector(`.download-trim[data-idx="${idx}"]`);
+  const btn    = document.querySelector(`.download-trim[data-idx="${idx}"]`);
   const textEl = btn?.querySelector('.btn-text');
 
-  if (btn) {
-    btn.disabled = true;
-    btn.classList.add('loading');
-    textEl.textContent = 'Preparing...';
-  }
+  const setLabel = (txt) => { if (textEl) textEl.textContent = txt; };
+
+  if (btn) { btn.disabled = true; btn.classList.add('loading'); }
+  setLabel('Preparing…');
+
+  const apiUrl =
+    `/api/download_video?source=${encodeURIComponent(clip.source)}` +
+    `&date=${encodeURIComponent(clip.date)}` +
+    `&from=${clip.start_sec}` +
+    `&to=${clip.stop_sec}` +
+    `&session_id=${window.SESSION_ID}`;
+
+  console.log('[download] calling API:', apiUrl);
 
   try {
-    const apiUrl =
-      `/api/download_video?source=${clip.source}` +
-      `&date=${clip.date}` +
-      `&from=${clip.start_sec}` +
-      `&to=${clip.stop_sec}` +
-      `&session_id=${window.SESSION_ID}`;
+    const res  = await fetch(apiUrl);
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); }
+    catch(e) { throw new Error(`Server error (${res.status}): ${text.slice(0,200)}`); }
 
-    // 🔹 backend encoding (this is where delay happens)
-    const res = await fetch(apiUrl);
-    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
 
-    if (!res.ok) throw new Error(data.error || 'Failed');
+    console.log('[download] API ok, download_url:', data.download_url);
+    setLabel('Downloading…');
 
-    // 🔹 start download
     await downloadFile(data.download_url,
       `${clip.source}_${clip.date}_${clip.start_sec}-${clip.stop_sec}.mp4`
     );
 
-    // ✅ finished
-    if (btn) {
-      btn.classList.remove('loading');
-      btn.classList.add('done');
-      textEl.textContent = '✓ Completed';
-    }
+    if (btn) { btn.classList.remove('loading'); btn.classList.add('done'); }
+    setLabel('✓ Done');
 
   } catch (err) {
-    console.error(err);
-    if (btn) {
-      btn.disabled = false;
-      btn.classList.remove('loading');
-      textEl.textContent = 'Download';
-    }
-    alert('Download failed');
+    console.error('[download] failed:', err);
+    if (btn) { btn.disabled = false; btn.classList.remove('loading'); }
+    setLabel('Download');
+    alert('Download failed: ' + err.message);
   }
 }
 
@@ -1609,11 +1607,11 @@ function downloadFile(url, filename) {
         URL.revokeObjectURL(blobUrl);
         resolve();
       } else {
-        reject();
+        reject(new Error(`File fetch returned HTTP ${xhr.status}`));
       }
     };
 
-    xhr.onerror = reject;
+    xhr.onerror = () => reject(new Error('Network error fetching file'));
     xhr.send();
   });
 }

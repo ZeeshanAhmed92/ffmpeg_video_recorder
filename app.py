@@ -38,6 +38,10 @@ DB = "app_database.db"
 active_recordings = {}
 recording_schedules = {}
 
+# Cached psutil.Process objects keyed by PID — reused across /api/process_stats
+# calls so cpu_percent(interval=None) has a prior sample and returns real data.
+_psutil_proc_cache: dict = {}
+
 # ── PID tracking ─────────────────────────────────────────────────────────────
 # Persist ffmpeg PIDs across app restarts so orphaned processes are killed
 # when the app starts up again. File lives next to app.py.
@@ -1243,6 +1247,13 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
         except OSError:
             pass
 
+    slot_start = time.time()
+    try:
+        io_baseline = psutil.Process(process.pid).io_counters().write_bytes
+    except Exception:
+        io_baseline = 0
+
+    now_dt = datetime.now()
     with recording_lock:
         active_recordings[source_id] = {
             "process": process,
@@ -1250,7 +1261,11 @@ def _start_recording_inner(schedule_data, multiDay, cached_codec=None):
             "source_url": source_url,
             "hls_time": int(duration),
             "output_dir": source_folder,
-            "started_at": time.time(),
+            "started_at": slot_start,
+            "io_write_baseline": io_baseline,
+            # per-hour segment tracking — resets at each HHMM boundary
+            "seg_io_baseline": io_baseline,
+            "seg_hour": now_dt.hour,
         }
         recording_schedules[source_id] = (schedule_data, multiDay)
 
@@ -4057,24 +4072,91 @@ def api_download_video():
     if not all_segment_files:
         return jsonify({"error": "No segment files found"}), 404
 
+    import json as _json
+
+    # Each entry: (full_input_path, dur_sec, start_sec_in_day, sort_key)
     parsed_files = []
+
     for f in all_segment_files:
         m = SEGMENT_RE.match(f)
         if not m:
+            continue
+        input_path = os.path.join(date_folder, f)
+        if os.path.exists(input_path + ".nomoov"):
+            logging.info(f"[download] skipping {f} (no moov / still recording)")
             continue
         try:
             t = datetime.strptime(m.group(1), SEGMENT_TIME_FMT)
             start_sec = t.hour * 3600 + t.minute * 60 + t.second
             part_n = m.group(2)
-            part_rank = (0, int(part_n)) if part_n is not None else (1, 0)
-            parsed_files.append((f, None, 3600, t, start_sec, part_rank))
+            sort_key = (0, int(part_n)) if part_n is not None else (1, 0)
+            dur = 3600
+            meta_path = input_path + ".meta.json"
+            if os.path.exists(meta_path):
+                try:
+                    with open(meta_path) as _mf:
+                        _meta = _json.load(_mf)
+                    if _meta.get("actual_start_sec_in_day") is not None:
+                        start_sec = float(_meta["actual_start_sec_in_day"])
+                    if _meta.get("duration_sec"):
+                        dur = float(_meta["duration_sec"])
+                except Exception:
+                    pass
+            parsed_files.append((input_path, dur, start_sec, sort_key))
         except ValueError:
             continue
+
+    # For each .nomoov (currently-recording) MP4, its HLS .ts files in live/
+    # are the only readable copy of that content.  Parse live.m3u8 and map
+    # segments to wall-clock time using actual_start_sec_in_day as the anchor.
+    live_dir = os.path.join(recording_folder, source_filter, "live")
+    m3u8_path = os.path.join(live_dir, "live.m3u8")
+    if os.path.exists(m3u8_path):
+        for f in all_segment_files:
+            nomoov_path = os.path.join(date_folder, f) + ".nomoov"
+            if not os.path.exists(nomoov_path):
+                continue
+            meta_path = os.path.join(date_folder, f) + ".meta.json"
+            if not os.path.exists(meta_path):
+                continue
+            try:
+                with open(meta_path) as _mf:
+                    _meta = _json.load(_mf)
+                hls_anchor = float(_meta["actual_start_sec_in_day"])
+            except Exception:
+                continue
+            # Parse live.m3u8 — only the segments still on disk matter.
+            try:
+                with open(m3u8_path) as _mf:
+                    lines = _mf.read().splitlines()
+                hls_segs, pending_dur = [], None
+                for line in lines:
+                    if line.startswith("#EXTINF:"):
+                        try:
+                            pending_dur = float(line.split(":")[1].rstrip(","))
+                        except Exception:
+                            pending_dur = None
+                    elif line.strip() and not line.startswith("#"):
+                        seg_name = line.strip()
+                        if seg_name.endswith(".ts") and not seg_name.endswith(".tmp"):
+                            hls_segs.append((seg_name, pending_dur))
+                            pending_dur = None
+            except Exception:
+                continue
+            # Map each .ts to its wall-clock start time.
+            wall = hls_anchor
+            for seg_name, seg_dur in hls_segs:
+                if seg_dur is None:
+                    continue
+                seg_path = os.path.join(live_dir, seg_name)
+                if os.path.exists(seg_path):
+                    parsed_files.append((seg_path, seg_dur, wall, (2, 0)))
+                wall += seg_dur
 
     if not parsed_files:
         return jsonify({"error": "No valid segment files found"}), 404
 
-    parsed_files.sort(key=lambda x: (x[4], x[5]))  # by start_sec, then part rank
+    parsed_files.sort(key=lambda x: (x[2], x[3]))  # by start_sec, then sort_key
 
     if from_sec is None:
         from_sec = 0
@@ -4085,18 +4167,18 @@ def api_download_video():
     if target_duration <= 0:
         return jsonify({"error": "Invalid time range"}), 400
 
+    if not user_session_id:
+        return jsonify({"error": "Missing session_id"}), 400
+
     selected_files = []  # List of (concat_path: str, clip_dur: int, is_temp: bool)
     total_duration = 0
     user_folder_path = Path(get_user_session_folder(user_session_id))
 
-    for f, _, dur, t, file_start_sec, _rank in parsed_files:
+    for input_path, dur, file_start_sec, _rank in parsed_files:
         file_end_sec = file_start_sec + dur
 
-        # Skip segments entirely before the requested range
         if file_end_sec <= from_sec:
             continue
-
-        # No more overlap possible after this
         if file_start_sec >= to_sec:
             break
 
@@ -4108,30 +4190,33 @@ def api_download_video():
         seek_sec = overlap_start_sec - file_start_sec
         clip_dur = overlap_end_sec - overlap_start_sec
 
-        input_path = os.path.join(date_folder, f)
+        # Always produce an .mp4 clip so the concat list is homogeneous.
+        # .ts files (from HLS fallback) need container remux even when no time
+        # trimming is required — mixing .ts and .mp4 in ffmpeg concat is fragile.
+        needs_remux = input_path.endswith(".ts")
+        needs_trim  = seek_sec > 0 or clip_dur < dur
 
-        # Full segment (no trim needed)?
-        if seek_sec == 0 and clip_dur == dur:
+        if not needs_remux and not needs_trim:
             concat_path = input_path
             is_temp = False
         else:
-            # Trim to a temp copy (fast, no re-encode); preserves the .mp4 container.
-            temp_ts = user_folder_path / f"tmp_clip_{f}"
-            cmd_trim = ["ffmpeg", "-y"]
+            base_name = os.path.splitext(os.path.basename(input_path))[0]
+            temp_mp4  = user_folder_path / f"tmp_clip_{base_name}.mp4"
+            cmd_trim  = ["ffmpeg", "-y"]
             if seek_sec > 0:
                 cmd_trim += ["-ss", str(seek_sec)]
             cmd_trim += ["-i", input_path]
-            if clip_dur < dur: #if clip_dur < dur - seek_sec:
+            if needs_trim and clip_dur < dur:
                 cmd_trim += ["-t", str(clip_dur)]
-            cmd_trim += ["-c", "copy", str(temp_ts)]
+            cmd_trim += ["-c", "copy", str(temp_mp4)]
 
-            logging.info(f"Trimming segment: {' '.join(cmd_trim)}")
+            logging.info(f"Preparing segment: {' '.join(cmd_trim)}")
             result = subprocess.run(cmd_trim, capture_output=True, text=True)
             if result.returncode != 0:
-                logging.error(f"Failed to trim segment: {result.stderr}")
-                return jsonify({"error": "Failed to trim segment", "details": result.stderr}), 500
+                logging.error(f"Failed to prepare segment: {result.stderr}")
+                return jsonify({"error": "Failed to prepare segment", "details": result.stderr[-2000:]}), 500
 
-            concat_path = str(temp_ts)
+            concat_path = str(temp_mp4)
             is_temp = True
 
         selected_files.append((concat_path, clip_dur, is_temp))
@@ -4140,64 +4225,29 @@ def api_download_video():
     if not selected_files:
         return jsonify({"error": "No files in given time range"}), 404
 
-    # Create concat list
+    # Create concat list in the user session folder (not shared recording dir)
     output_mp4 = user_folder_path / f"{source_filter}_{date_filter}_{from_sec}-{to_sec}.mp4"
-    concat_list_path = os.path.join(date_folder, "concat_list.txt")
+    concat_list_path = str(user_folder_path / "concat_list.txt")
     with open(concat_list_path, "w", encoding="utf-8") as concat_file:
         for concat_path, _, _ in selected_files:
             abs_path = os.path.abspath(concat_path)
             concat_file.write(f"file '{Path(abs_path).as_posix()}'\n")
 
-    '''cmd_concat = [
+    # Stream-copy (no re-encode) — fast, lossless, works for h264/aac sources.
+    cmd_concat = [
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", concat_list_path,
         "-c", "copy",
-        str(output_mp4)
-    ]'''
-
-    '''
-    cmd_concat_cpu = [
-        "ffmpeg", "-y",
-        "-f", "concat", "-safe", "0",
-        "-i", concat_list_path,
-        "-map", "0:v:0",
-        "-map", "0:a?",
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "23",
-        "-c:a", "aac",
         "-movflags", "+faststart",
         str(output_mp4)
     ]
-    '''
-    cmd_concat_gpu = [
-        "ffmpeg", "-y",
-        "-f", "concat", "-safe", "0",
-        "-i", concat_list_path,
-        # map streams
-        "-map", "0:v:0",
-        "-map", "0:a?",
-        # NVIDIA GPU encoding
-        "-c:v", "h264_nvenc",
-        "-preset", "p4",          # p1 fastest, p7 best quality
-        "-rc", "vbr",
-        "-cq", "23",               # quality (lower = better)
-        "-b:v", "0",
-        # audio
-        "-c:a", "aac",
-        # streaming friendly
-        "-movflags", "+faststart",
-        str(output_mp4)
-    ]
-
-    cmd_concat = cmd_concat_gpu
 
     logging.info(f"Running FFmpeg concat: {' '.join(cmd_concat)}")
     result = subprocess.run(cmd_concat, capture_output=True, text=True)
     if result.returncode != 0:
         logging.error(f"FFmpeg concat failed: {result.stderr}")
-        return jsonify({"error": "Failed to create MP4", "details": result.stderr}), 500
+        return jsonify({"error": "Failed to create MP4", "details": result.stderr[-2000:]}), 500
 
     # Clean up temp clips (concat list cleaned below)
     for concat_path, _, is_temp in selected_files:
@@ -4238,6 +4288,79 @@ def get_user_session_folder(session_id: str) -> Path:
     folder = USER_DATA_ROOT / session_id
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+@app.route("/api/process_stats")
+def api_process_stats():
+    now = time.time()
+    current_hour = datetime.now().hour
+    results = []
+
+    with recording_lock:
+        snapshot = list(active_recordings.items())
+
+    # Single bulk query for all source names
+    if snapshot:
+        ids = [sid for sid, _ in snapshot]
+        placeholders = ",".join("?" * len(ids))
+        name_rows = query_db(
+            f"SELECT id, name FROM input_sources WHERE id IN ({placeholders})", ids
+        )
+        id_to_name = {r["id"]: r["name"] for r in name_rows} if name_rows else {}
+    else:
+        id_to_name = {}
+
+    # Evict stale PIDs from the psutil cache
+    active_pids = {info["process"].pid for _, info in snapshot if info.get("process")}
+    for pid in list(_psutil_proc_cache):
+        if pid not in active_pids:
+            _psutil_proc_cache.pop(pid, None)
+
+    for source_id, info in snapshot:
+        proc = info.get("process")
+        if proc is None or proc.poll() is not None:
+            continue
+        pid = proc.pid
+        started_at = info.get("started_at", now)
+
+        entry = {
+            "source_id": source_id,
+            "pid": pid,
+            "uptime_sec": int(now - started_at),
+            "cpu_percent": None,
+            "mem_mb": None,
+            "disk_write_mb": None,
+            "name": id_to_name.get(source_id, f"source_{source_id}"),
+        }
+        try:
+            # Reuse cached Process so cpu_percent has a prior sample each call
+            ps = _psutil_proc_cache.get(pid)
+            if ps is None:
+                ps = psutil.Process(pid)
+                ps.cpu_percent(interval=None)  # seed — first call always returns 0
+                _psutil_proc_cache[pid] = ps
+
+            io  = ps.io_counters()
+            mem = ps.memory_info()
+            entry["cpu_percent"] = round(ps.cpu_percent(interval=None), 1)
+            entry["mem_mb"]      = round(mem.rss / 1024 / 1024, 1)
+
+            # Reset segment baseline at each hour boundary
+            with recording_lock:
+                rec = active_recordings.get(source_id)
+                if rec is not None and rec.get("seg_hour") != current_hour:
+                    rec["seg_io_baseline"] = io.write_bytes
+                    rec["seg_hour"] = current_hour
+                seg_baseline = (rec or {}).get("seg_io_baseline", 0)
+
+            entry["disk_write_mb"] = round((io.write_bytes - seg_baseline) / 1024 / 1024, 1)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            _psutil_proc_cache.pop(pid, None)
+
+        results.append(entry)
+
+    results.sort(key=lambda x: x["name"])
+    return jsonify(results)
 
 
 @app.route("/api/system_stats")

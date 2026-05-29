@@ -145,42 +145,8 @@ def daily_job():
         logger.error("get_setting or query_db not initialized in daily_jobs!")
         return
 
-    # === Part 1: Create tomorrow's folder for ongoing multi-day recordings ===
     base_folder = get_setting("recording_folder", "/mnt/RECORD")
-    running_schedules = query_db("SELECT * FROM schedules WHERE status != 'completed'")
-    today = datetime.now().date()
-    tomorrow = today + timedelta(days=1)
-    tomorrow_str = tomorrow.strftime("%Y%m%d")
-    
-    
-    logger.info(f"Checking {len(running_schedules)} active schedules for tomorrow folder creation...")
-
-    for sched in running_schedules:
-        try:
-            start_dt = datetime.strptime(sched['start_datetime'], "%Y-%m-%d %H:%M:%S")
-            end_dt = datetime.strptime(sched['end_datetime'], "%Y-%m-%d %H:%M:%S")
-
-            if end_dt.date() >= tomorrow and start_dt.date() <= tomorrow:
-                source = query_db(
-                    "SELECT record_folder_name FROM input_sources WHERE id = ?",
-                    (sched['source_id'],), one=True
-                )
-                if source:
-                    record_folder_name = source['record_folder_name']
-                    source_path = os.path.join(base_folder, record_folder_name)
-                    tomorrow_folder = os.path.join(source_path, tomorrow_str)
-
-                    if not os.path.exists(tomorrow_folder):
-                        os.makedirs(tomorrow_folder, exist_ok=True)
-                        logger.info(f"[CREATED] Tomorrow folder: {tomorrow_folder} (schedule ID: {sched['id']})")
-                    else:
-                        logger.debug(f"[SKIPPED] Tomorrow folder already exists: {tomorrow_folder}")
-                else:
-                    logger.warning(f"[SKIP] No input source found for schedule ID: {sched['id']}")
-            else:
-                logger.debug(f"[IGNORE] Schedule {sched['id']} does not span into tomorrow.")
-        except Exception as e:
-            logger.error(f"[ERROR] Failed to process schedule {sched.get('id', 'unknown')}: {e}")
+    tomorrow_str = (datetime.now().date() + timedelta(days=1)).strftime("%Y%m%d")
 
 
     # === Part 2: Delete user session folders older than 1 hour ===
