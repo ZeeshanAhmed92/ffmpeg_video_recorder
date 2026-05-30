@@ -13,6 +13,7 @@ import math
 import glob
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.jobstores.base import JobLookupError
 from collections import defaultdict
 from daily_jobs import setup_daily_jobs
 from transcoding_job import setup_transcoding_job
@@ -1444,7 +1445,11 @@ def re_schedule_recording(re_schedule_data):
         if (job.id.startswith(f"start_{source_id}_") or
             job.id.startswith(f"stop_{source_id}_") or
             job.id.startswith(f"cleanup_{source_id}_")):
-            scheduler.remove_job(job.id)
+            try:
+                scheduler.remove_job(job.id)
+            except JobLookupError:
+                # Already removed by a concurrent re-schedule — fine.
+                pass
 
     # ---- Build & merge intervals ----
     intervals = build_week_intervals(schedule)
@@ -1908,7 +1913,7 @@ def api_sources():
 
 @app.route("/api/sources/<int:source_id>/reset_errors", methods=["POST"])
 def reset_source_errors(source_id):
-    """Clear the MAX_RESTARTS lockout for a source so it can attempt recording again."""
+    """Clear the per-source restart backoff state so the next gap-check retries immediately."""
     _clear_restart_state(source_id)
     update_recording_status_on_schedule_db(source_id, "error", "Errors reset — will retry on next gap-check")
     logger.info(f"[RESET] Restart state cleared for source_id={source_id}")

@@ -113,9 +113,21 @@ def recycle_until_disk_ok(base_folder, max_percent=85):
         logger.warning("No date folders found for recycling.")
         return
 
+    # Never delete today's or yesterday's folders — active ffmpeg writers
+    # have their live/ directories under these paths. Deleting them mid-write
+    # causes ffmpeg to crash and triggers the supervisor backoff loop.
+    today_str = datetime.now().strftime("%Y%m%d")
+    yesterday_str = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
+    protected = {today_str, yesterday_str}
+
     for folder_date, folder_path in date_folders:
         if current_usage <= max_percent:
             break
+
+        folder_name = os.path.basename(folder_path)
+        if folder_name in protected:
+            logger.info(f"[RECYCLER] Skipping protected folder {folder_path} (active recording window)")
+            continue
 
         try:
             shutil.rmtree(folder_path)
@@ -129,8 +141,9 @@ def recycle_until_disk_ok(base_folder, max_percent=85):
         logger.info(f"Disk usage after cleanup: {current_usage}%")
 
     if current_usage > max_percent:
-        logger.warning(
-            f"Cleanup finished but disk still above limit: {current_usage}%"
+        logger.critical(
+            f"Cleanup finished but disk still above limit: {current_usage}% "
+            f"— only today/yesterday folders remain (protected). Free space manually."
         )
     else:
         logger.info(
