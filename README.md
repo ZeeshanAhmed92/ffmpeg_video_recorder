@@ -1,222 +1,131 @@
-How to creat serice
-https://chatgpt.com/c/69b97c0a-f084-8323-a0ba-111d09d4253f
+<div align="center">
 
-New Ubunut PC Setup
-====================
+# 🎥 FFDash: 24/7 Multi-Channel Live TV Recorder
 
-Install latest ffmpeg 
----------------------
-sudo add-apt-repository ppa:savoury1/ffmpeg4
+**A self-healing broadcast recording platform that schedules, records, archives and plays back hundreds of live TV streams, and feeds the audio to AI transcription.**
+
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
+![Flask](https://img.shields.io/badge/Flask-Dashboard-000000?style=flat-square&logo=flask&logoColor=white)
+![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2B%20MP4-007808?style=flat-square&logo=ffmpeg&logoColor=white)
+![yt-dlp](https://img.shields.io/badge/yt--dlp-YouTube%20Live-FF0000?style=flat-square&logo=youtube&logoColor=white)
+![APScheduler](https://img.shields.io/badge/APScheduler-cron-blue?style=flat-square)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
+![Video.js](https://img.shields.io/badge/Video.js-player-F7DF1E?style=flat-square)
+
+</div>
+
+---
+
+## 📌 Overview
+
+Media monitoring runs on reliable recordings: if a stream drops at 3 AM, that hour is lost forever. **FFDash** records live TV around the clock from **UDP multicast, RTSP, HTTP and YouTube Live**, writes **hourly MP4 archives** plus a rolling **live HLS** stream, and restarts any recorder that crashes or goes silent. A web dashboard manages sources, weekly schedules, playback, clip export and settings.
+
+**In production:** 200+ TV channels, 120+ recording at the same time, on a single server with 15 TB of storage.
+
+## ✨ Highlights
+
+- 🛡️ **Self-healing supervisor**: checks every FFmpeg process every 0.5 s; restarts crashes with exponential backoff (2 s → 120 s) and kills streams that stall (no new segment for 25 s)
+- 🔁 **Gap checker**: every 5 s, restarts any source that should be recording but isn't
+- 💾 **Two outputs from one read**: hourly fast-start MP4 archives (`<source>/<YYYYMMDD>/HHMM.mp4`) and a 1-hour rolling live HLS window, using `-c copy` with no re-encoding, so many channels fit on one machine
+- ⏱️ **Clock-accurate hours**: recordings start 30 s before each slot so every hour boundary is cut cleanly; pre-roll files are cleaned up automatically
+- 📺 **YouTube Live support**: a yt-dlp sidecar pipes the stream into FFmpeg and handles CDN URLs, the n-challenge and cookie-based Premium (ad-free) playback
+- 🎞️ **Smart playback**: an hour-timeline UI (green = recorded, red = gap, striped = live) seeks across archive files and switches to live HLS for the current hour
+- ✂️ **Clip export**: trims and joins segments, then transcodes to MP4 on the GPU with `h264_nvenc`
+- 🧹 **Disk management**: daily jobs create date folders, clear old sessions and recycle the oldest recordings when the disk passes 85%
+
+## 🏗️ Architecture
+
+```text
+ Sources (UDP · RTSP · HTTP · YouTube via yt-dlp)
+        │
+        ▼
+ APScheduler (weekly slots, 30 s pre-roll) ──► FFmpeg recorder (one per source)
+        │                                         ├─► HHMM.mp4 hourly archive
+        │                                         └─► live/ HLS (2 s segments, 1 h window)
+        ▼
+ Supervisor (0.5 s health + stall watchdog, backoff restart)  ·  Gap checker (5 s)
+        │
+        ▼
+ Flask API + dashboard ─► sources · schedules · playback (Video.js) · clip export · settings
+        │
+        ▼
+ Audio ─► AI transcription pipeline
+```
+
+| Module | Role |
+|---|---|
+| `app.py` | Flask app, REST API, scheduling, start/stop recording |
+| `ffmpeg_supervisor.py` | Health monitoring, stall detection and crash restarts with backoff |
+| `daily_jobs.py` | Date folders, session cleanup, disk recycling |
+| `transcoding_job.py` | Background MPEG-2 → H.264 transcoder |
+| `init_db.py` | SQLite schema (sources, schedules, settings) |
+| `templates/`, `static/` | Single-page dashboard (Video.js, noUiSlider schedule picker) |
+
+## 🚀 Getting Started
+
+```bash
+# System dependencies
+sudo apt install -y ffmpeg nodejs        # Node.js ≥ 20 is needed for YouTube sources
+
+# Python dependencies
+pip install -r requirements.txt
+
+# Run (creates the database on first start), listens on :5004
+python3 app.py
+
+# Production mode: daily-rotating logs
+FLASK_ENV=production python3 app.py
+```
+
+If UDP multicast sources don't connect, route multicast to your network interface:
+
+```bash
+sudo ip route add 224.0.0.0/4 dev <interface>
+```
+
+YouTube cookie and Premium setup is covered in [`YOUTUBE_COOKIES_SETUP.md`](YOUTUBE_COOKIES_SETUP.md).
+
+<details>
+<summary><b>🖥️ Building FFmpeg with NVIDIA GPU (NVENC/CUDA) support on Ubuntu</b></summary>
+
+```bash
+# Build dependencies
 sudo apt update
-sudo apt install ffmpeg
+sudo apt install -y build-essential pkg-config yasm nasm cmake git \
+    libx264-dev libx265-dev libvpx-dev libfdk-aac-dev libfreetype6-dev \
+    libmp3lame-dev libopus-dev libass-dev libdrm-dev libharfbuzz-dev libfontconfig1-dev
 
-Install python pkgs
--------------------
-sudo apt update
-sudo apt install -y python3-pip
-python3 -m pip install --user flask
-python3 -m pip install --user apscheduler
-python3 -m pip install --user psutil
-
-Install YouTube support (yt-dlp + cookie extraction)
-----------------------------------------------------
-sudo apt install -y libsecret-1-0 libffi-dev libssl-dev build-essential
-python3 -m pip install --user yt-dlp secretstorage
-
-Notes:
-- yt-dlp is only loaded when a YouTube URL is added as a source — install is optional otherwise.
-- secretstorage is only required for `--cookies-from-browser chrome` (Linux Secret Service).
-- To record age-gated / member-only content, set the "YouTube Cookies — Browser" or
-  "YouTube Cookies — File Path" field on the Settings page.
-
-
-Install ffmpeg with GPU support on Ubunutu 12.04
-------------------------------------------------
-#  FFmpeg Build with NVENC, CUDA, and FFplay on Ubuntu
-
-#  Install system dependencies
-
-sudo apt update
-sudo apt install -y \
-    build-essential pkg-config yasm nasm cmake git \
-    libx264-dev libx265-dev libvpx-dev libfdk-aac-dev \
-    libfreetype6-dev libmp3lame-dev libopus-dev libass-dev \
-    libdrm-dev libharfbuzz-dev libfontconfig1-dev
-
-
-Note: libfreetype6-dev is required for drawtext.
-libharfbuzz-dev improves text rendering for complex scripts.
-
-#  Install NVIDIA driver and CUDA support
-
+# NVIDIA driver
 sudo apt install nvidia-driver-570
-
-# Optional: verify driver
 nvidia-smi
 
-
-#  Make sure NVENC libraries are available:
-
-dpkg -l | grep nvidia-encode
-ls /usr/local/include/ffnvcodec/nvEncodeAPI.h
-
-
-#  If not present, install nv-codec-headers:
-
+# NVENC headers (if /usr/local/include/ffnvcodec/nvEncodeAPI.h is missing)
 git clone https://github.com/FFmpeg/nv-codec-headers.git
-cd nv-codec-headers
-make
-sudo make install
-sudo ldconfig
+cd nv-codec-headers && make && sudo make install && sudo ldconfig && cd ..
 
+# Build FFmpeg
+git clone https://git.ffmpeg.org/ffmpeg.git && cd ffmpeg
+./configure --prefix=/usr/local --enable-gpl --enable-nonfree \
+    --enable-libx264 --enable-libx265 --enable-libvpx --enable-libfdk-aac \
+    --enable-libfreetype --enable-libmp3lame --enable-libopus --enable-libass \
+    --enable-ffplay --enable-nvenc --enable-cuda --enable-cuvid \
+    --enable-libdrm --enable-libharfbuzz
+make -j"$(nproc)" && sudo make install
 
-#  Clone FFmpeg source
-git clone https://git.ffmpeg.org/ffmpeg.git
-cd ffmpeg
-./configure --prefix=/usr/local --enable-gpl --enable-nonfree --enable-libx264 --enable-libx265 --enable-libvpx --enable-libfdk-aac --enable-libfreetype --enable-libmp3lame --enable-libopus --enable-libass --enable-ffplay --enable-nvenc --enable-cuda --enable-cuvid --enable-libdrm --enable-libharfbuzz
-
-make -j$(nproc)
-sudo make install
-
-# Verify build
-ffmpeg -version
-ffmpeg -filters | grep drawtext
+# Verify
 ffmpeg -encoders | grep nvenc
-ffplay -version
+```
 
+</details>
 
+## 🧰 Tech Stack
 
+Python · Flask · FFmpeg · yt-dlp · APScheduler · SQLite · psutil · Video.js · JavaScript · HLS · NVIDIA NVENC
 
-  
-### If tv source url not works fix it by
+---
 
-sudo ip route add 224.0.0.0/4 dev enp3s0
+<div align="center">
 
+Built by **[Zeeshan Ahmed](https://github.com/ZeeshanAhmed92)** · AI Engineer · [LinkedIn](https://www.linkedin.com/in/zeeshanahmed2015)
 
-
-To DO
-Trascoding script
-Session clear task-----Done
-Side menu for channel---- Done
-Right side gallery with text--- Done
-Trimm with playback multiple--- Done
-Create date at midnight --- Done
-Delete recrod folder
-Recycling.
-
-
-# ffmpeg_tv_record
-
-Create dashboard
-
-
-rtsp Test url: 
-   rtsp://170.93.143.139/rtplive/470011e600ef003a004ee33696235daa
-   http://77.222.181.11:8080/mjpg/video.mjpg
-   http://61.211.241.239/nphMotionJpeg?Resolution=320x240&Quality=Standard
-   http://takemotopiano.aa1.netvolante.jp:8190/nphMotionJpeg?Resolution=640x480&Quality=Standard&Framerate=30
-   
-https://d2zihajmogu5jn.cloudfront.net/bipbop-advanced/bipbop_16x9_variant.m3u8
-
-Record rtsp:
-   ffmpeg -i "http://takemotopiano.aa1.netvolante.jp:8190/nphMotionJpeg?Resolution=640x480&Quality=Standard&Framerate=30" -c copy -f segment -segment_time 20 -reset_timestamps 1 -strftime 1 "recordings\test.mp4"
-
-
-TV URL:
-
-Z_News : udp://@224.2.2.20:3000
-aajTak : udp://@224.2.2.208:3000
-
-
-Generate video
---------------
-ffmpeg -f lavfi -i "testsrc=duration=60:size=1280x720:rate=25" -vf "drawtext=text='%{pts\:hms}.%{eif\:mod(trunc(1000*t)\,1000)\:d\:03}':x=20:y=40:fontsize=48:fontcolor=white:box=1:boxcolor=black" -c:v libx264 -pix_fmt yuv420p test_timestamps_60s.mp4
-
-
-record 24 hours:
-----------------
-ffmpeg -f lavfi -i "testsrc=size=1280x720:rate=5:duration=86400"  -vf "drawtext=text='%{pts\:hms}.%{eif\:mod(trunc(1000*t)\,1000)\:d\:03}':x=20:y=40:fontsize=48:fontcolor=white:box=1:boxcolor=black@0.5"  -c:v libx264 -preset ultrafast -pix_fmt yuv420p  -f segment -segment_time 300 -reset_timestamps 1 test_24h_%03d.ts
-
-
-
-Stream command:
---------------
-ffmpeg -re -i test_timestamps_60s.mp4 -c copy -f mpegts udp://127.0.0.1:1234
-
-
-Recrod command:
----------------
-ffmpeg -i "udp://127.0.0.1:1234" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 "recordings/test_%Y-%m-%d_%H-%M-%S.mp4"
-ffmpeg -i "rtsp://127.0.0.1:8554/mystream" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 "recordings/test_%Y-%m-%d_%H-%M-%S.mp4"
-
-
-ffmpeg -i "udp://@224.2.2.20:3000" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 "recordings/SRC1_%Y-%m-%d_%H-%M-%S.mp4"
-ffmpeg -i "udp://@224.2.2.207:3000" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 "recordings/SRC2_%Y-%m-%d_%H-%M-%S.mp4"
-ffmpeg -i "udp://@224.2.2.208:3000" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 "recordings/SRC3_%Y-%m-%d_%H-%M-%S.mp4"
-
-
-ffmpeg -i "udp://@224.2.2.20:3000" -c copy -f segment -segment_time 300 -reset_timestamps 1 -strftime 1 -t 01:00:00 "recordings/SRC1_%Y-%m-%d_%H-%M-%S.mp4"
-
-Record in ts format
---------------------
-ffmpeg -i "udp://@224.2.2.20:3000" -c copy -f segment -segment_time 20 -reset_timestamps 1 -strftime 1 -t 00:01:00 "recording_ts\SRC1_%Y-%m-%d_%H-%M-%S.ts"
-
-
-
-
-stop at 59 second
-ffmpeg -i "udp://127.0.0.1:1234" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 -t 00:00:59 "recordings/test_%Y-%m-%d_%H-%M-%S.mp4"
-ffmpeg -i "udp://127.0.0.1:1234" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 "recordings/test_%Y-%m-%d_%H-%M-%S.mp4"
-
-
-ffmpeg -i "udp://127.0.0.1:1234" -c copy -f segment -segment_time 10 -reset_timestamps 1 -strftime 1 -movflags +faststart "recordings/test_%Y-%m-%d_%H-%M-%S.mp4"
-
-Concate
-========
-Get-ChildItem recording_ts\SRC1_*.ts | ForEach-Object { "file '$($_.FullName)'" } | Out-File file_list.txt -Encoding ascii
-
-
-ffmpeg -i "udp://@224.2.2.20:3000" -c copy -f hls -hls_time 20 -hls_list_size 0 -strftime 1 -t 00:02:00 "recordings_m3u8/output_%Y-%m-%d_%H-%M-%S.m3u8"
-
-
-
-ffmpeg -hide_banner -loglevel info -y -i udp://@224.2.2.20:3000 -c copy -t 00:02:00 -f hls -hls_time 30 -hls_list_size 0 -hls_flags append_list+omit_endlist+program_date_time+split_by_time RECORD/%Y-%m-%d/1_%H-%M-%S.ts RECORD/%Y-%m-%d/1.
-
-ffmpeg -hide_banner -loglevel info -y -i udp://@224.2.2.20:3000 -c copy -t 00:02:00 -f hls -hls_time 30 -hls_list_size 0 -hls_flags append_list+omit_endlist+program_date_time+split_by_time -hls_segment_filename "RECORD/%Y-%m-%d/1_%H-%M-%S.ts" "RECORD/%Y-%m-%d/1.m3u8" -strftime 1
-
-
-
-This command works
-ffmpeg -y -i udp://@224.2.2.20:3000 -c copy -t 00:02:00 -f hls -hls_time 30 -hls_list_size 0 -hls_flags append_list+omit_endlist+program_date_time+split_by_time -strftime 1 -hls_segment_filename "RECORD/2025-10-08/1_%H-%M-%S.ts" "RECORD/2025-10-08/1.m3u8"
-
-
-ffmpeg -y -i udp://@224.2.2.20:3000 -c copy -t 00:02:00 -f hls -hls_time 30 -hls_list_size 0 -hls_flags append_list+omit_endlist+program_date_time+split_by_time -strftime 1 -hls_segment_filename "RECORD/%Y-%m-%d/1_%H-%M-%S.ts" "RECORD/%Y-%m-%d/1.m3u8"
-
-
-
-ffmpeg -y -i udp://@224.2.2.20:3000 -c copy -t 00:02:00 -f hls -hls_time 20 -hls_list_size 0 -hls_flags append_list+omit_endlist+program_date_time+split_by_time -strftime 1 -strftime_mkdir 1 -hls_segment_filename "RECORD/%Y-%m-%d/1_%H-%M-%S.ts" "RECORD/1.m3u8"
-
-
-ffmpeg -y -i udp://@224.2.2.20:3000 -c copy -t 00:02:00 -f hls -hls_time 20 -hls_list_size 0 -hls_flags append_list+omit_endlist+program_date_time+split_by_time -strftime 1 -strftime_mkdir 1 -hls_segment_filename "RECORD/%Y-%m-%d/1_%H-%M-%S.ts" "RECORD/1.m3u8"
-
-
-This command works
-ffmpeg -i udp://@224.2.2.20:3000 -c copy -f hls -hls_time 20 -hls_list_size 0 -strftime 1 -t 00:02:00 "RECORD/%Y-%m-%d/%Y-%m-%d_%H-%M-%S.m3u8"
-
-
-ffmpeg  -y -i "rtsp://127.0.0.1:8554/mystream" -c copy -t 180 -f hls -hls_time 20 -hls_list_size 0 -hls_flags append_list+program_date_time+split_by_time -strftime 1 -strftime_mkdir 1 -hls_segment_filename "%Y-%m-%d/CAM01_%H-%M-%S.ts" CAM01.m3u8
-
-
-ffmpeg -y -i "rtsp://127.0.0.1:8554/mystream" -c copy -t 180 -f segment -segment_time 20 -segment_format mpegts -reset_timestamps 0 -strftime 1 -strftime_mkdir 1 "%Y-%m-%d/CAM01_%H-%M-%S.ts"
-
-
-ffmpeg -y -i "udp://@224.2.2.20:3000" -c copy -t 60 -f segment -segment_time 10 -segment_format mpegts -reset_timestamps 0 -strftime 1 -strftime_mkdir 1 "%Y-%m-%d/CAM01_H-%M-%S.ts"
-
-ffmpeg -y -i "udp://@224.2.2.20:3000" -c copy -t 60 -f segment -segment_time 10 -segment_format mpegts -reset_timestamps 0 -strftime 1 -strftime_mkdir 1 "%Y-%m-%d/CAM01_-%M-%S.ts"
-
-
-
-
-
-
-
+</div>
