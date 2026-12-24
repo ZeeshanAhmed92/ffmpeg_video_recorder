@@ -19,3 +19,13 @@ RECORD/
 *.mp4
 
 venv/
+
+# Local tooling, runtime state and private data
+.claude/
+active_ffmpeg_pids.json
+*.xlsx
+Ref/
+toDo.txt
+live/
+.venv/
+.env
